@@ -218,8 +218,18 @@ async fn run_download(
     id: String,
 ) {
     let Some(item) = store.find(&id) else { return };
-    let snapshot = item.lock().clone();
+    let mut snapshot = item.lock().clone();
     if snapshot.status == DownloadStatus::Completed { return; }
+
+    // History snapshots strip captured URLs but keep the page URL. An empty
+    // URL must not be classified as a direct file on resume: re-resolve the
+    // page with yt-dlp instead.
+    if snapshot.url.is_empty() && !snapshot.page_url.is_empty() {
+        snapshot.url = snapshot.page_url.clone();
+        update(&store, &ui, &id, |i| {
+            if i.url.is_empty() { i.url = i.page_url.clone(); }
+        });
+    }
 
     let kind = classify::classify(&snapshot.url, &snapshot.quality);
     let token = snapshot.token.clone();

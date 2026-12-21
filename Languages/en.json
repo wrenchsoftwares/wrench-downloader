@@ -180,5 +180,20 @@
   "download.percentDownloaded": "{0}% downloaded",
   "download.percentOf": "{0}% of {1}",
   "engine.resuming": "Resuming download",
-  "engine.starting": "Starting download"
+  "engine.starting": "Starting download",
+  "table.fileName": "File name",
+  "table.folder": "Folder",
+  "table.size": "Size",
+  "table.progress": "Progress",
+  "table.speed": "Speed",
+  "table.eta": "ETA",
+  "table.status": "Status",
+  "table.dateAdded": "Date added",
+  "table.actions": "Actions",
+  "row.more": "More actions",
+  "row.pause": "Pause",
+  "row.resume": "Resume",
+  "row.openFolder": "Open folder",
+  "row.remove": "Remove from list",
+  "settings.unlimited": "Unlimited"
 }

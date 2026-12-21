@@ -180,5 +180,20 @@
   "download.percentDownloaded": "{0} % téléchargé",
   "download.percentOf": "{0} % de {1}",
   "engine.resuming": "Reprise du téléchargement",
-  "engine.starting": "Démarrage du téléchargement"
+  "engine.starting": "Démarrage du téléchargement",
+  "table.fileName": "Nom du fichier",
+  "table.folder": "Dossier",
+  "table.size": "Taille",
+  "table.progress": "Progression",
+  "table.speed": "Vitesse",
+  "table.eta": "Temps restant",
+  "table.status": "État",
+  "table.dateAdded": "Date d'ajout",
+  "table.actions": "Actions",
+  "row.more": "Plus d'actions",
+  "row.pause": "Pause",
+  "row.resume": "Reprendre",
+  "row.openFolder": "Ouvrir le dossier",
+  "row.remove": "Retirer de la liste",
+  "settings.unlimited": "Illimité"
 }

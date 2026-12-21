@@ -2152,8 +2152,6 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f4e5aff50636223b268a687ad5788ec54fa77c8e57ca9e53d158f19e0425d95"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2162,6 +2160,7 @@ dependencies = [
  "chrono",
  "data-url",
  "futures",
+ "gpui-bidi",
  "gpui-pre",
  "gpui-pre-macros",
  "gpui-pre-sum-tree",
@@ -2189,6 +2188,16 @@ dependencies = [
  "unicode-segmentation",
  "web-time",
  "windows 0.58.0",
+]
+
+[[package]]
+name = "gpui-bidi"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451e9db3745b499d24011e3927feb95994ec9a35add4b3d98d21b9bef2469aa4"
+dependencies = [
+ "gpui-pre",
+ "unicode-bidi",
 ]
 
 [[package]]
@@ -8275,6 +8284,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha1_smol",
  "shell-words",
  "tempfile",
  "thiserror 2.0.21",

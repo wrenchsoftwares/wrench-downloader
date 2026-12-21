@@ -5,13 +5,36 @@ use gpui::prelude::FluentBuilder;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::{ActiveTheme, Disableable, Theme, ThemeMode};
+use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::IconName;
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, Theme, ThemeMode};
 use gpui_kit::*;
 use parking_lot::Mutex;
+
+/// Godot-style `text_direction = auto`: the paragraph starts at the edge its
+/// first strong character reads from. Arabic/Hebrew starts right, Latin/CJK
+/// starts left; digits and punctuation are skipped.
+pub(crate) fn natural_text_align(text: &str) -> TextAlign {
+    for c in text.chars() {
+        let u = c as u32;
+        let rtl = (0x0590..=0x08FF).contains(&u)   // Hebrew, Arabic, Syriac, Thaana
+            || (0xFB1D..=0xFDFF).contains(&u)       // Arabic presentation forms
+            || (0xFE70..=0xFEFF).contains(&u);
+        if rtl { return TextAlign::Right; }
+        let ltr = c.is_ascii_alphabetic()
+            || (0x00C0..=0x024F).contains(&u)       // Latin extended
+            || (0x0370..=0x052F).contains(&u)       // Greek / Cyrillic
+            || (0x4E00..=0x9FFF).contains(&u);      // CJK
+        if ltr { return TextAlign::Left; }
+    }
+    TextAlign::Left
+}
+
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -43,6 +66,12 @@ pub struct AppView {
     torrent_picker: Option<TorrentPickerState>,
     confirm_delete: Option<String>,
     settings_tab: usize,
+    table: Entity<TableState<DownloadsDelegate>>,
+    table_widths: Arc<Mutex<Vec<Pixels>>>,
+    downloads_input: Entity<InputState>,
+    fragments_input: Entity<InputState>,
+    rate_input: Entity<InputState>,
+    retry_input: Entity<InputState>,
 }
 
 impl AppView {
@@ -50,8 +79,115 @@ impl AppView {
         runtime: AppRuntime,
         url_input: Entity<InputState>,
         settings_folder: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
         let status = runtime.localization.get("main.ready");
+        let settings = runtime.settings.lock().clone();
+        let mut delegate = DownloadsDelegate::new(runtime.clone(), cx);
+        let table_widths = Arc::new(Mutex::new(
+            delegate.columns.iter().map(|column| column.width).collect::<Vec<_>>()
+        ));
+        delegate.widths = table_widths.clone();
+        let table = cx.new(|cx| {
+            TableState::new(delegate, window, cx)
+                .col_resizable(true)
+                .sortable(true)
+                .row_selectable(false)
+                .col_selectable(false)
+                .cell_selectable(false)
+                .select_on_modifier_click(false)
+        });
+        cx.subscribe(&table, |this, _, event: &TableEvent, cx| {
+            if let TableEvent::ColumnWidthsChanged(widths) = event {
+                *this.table_widths.lock() = widths.clone();
+                cx.notify();
+            }
+        }).detach();
+        // NumberInput keeps both paths: type a value or use its step buttons.
+        let number = |value: i32, min: f64, max: f64, step: f64, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx)
+                .default_value(value.to_string())
+                .min(min).max(max).step(step))
+        };
+        let downloads_input = number(settings.maximum_concurrent_downloads, 1., 8., 1., window, cx);
+        let fragments_input = number(settings.concurrent_fragments, 1., 32., 1., window, cx);
+        let rate_input = number(settings.maximum_download_rate_kbps, 0., 1_000_000., 1_000., window, cx);
+        let retry_input = number(settings.auto_retry_count, 0., 10., 1., window, cx);
+
+        cx.subscribe_in(&downloads_input, window, |this, input, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Focus => {
+                    // Defer to the next frame so a click's caret placement
+                    // cannot override the selection.
+                    let input = input.clone();
+                    cx.on_next_frame(window, move |_, window, cx| {
+                        input.update(cx, |state, scx| state.select_all(window, scx));
+                    });
+                }
+                InputEvent::Change => {
+                    this.settings_draft.maximum_concurrent_downloads =
+                        input.read(cx).value().parse::<i32>().unwrap_or(1).clamp(1, 8);
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }).detach();
+        cx.subscribe_in(&fragments_input, window, |this, input, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Focus => {
+                    // Defer to the next frame so a click's caret placement
+                    // cannot override the selection.
+                    let input = input.clone();
+                    cx.on_next_frame(window, move |_, window, cx| {
+                        input.update(cx, |state, scx| state.select_all(window, scx));
+                    });
+                }
+                InputEvent::Change => {
+                    this.settings_draft.concurrent_fragments =
+                        input.read(cx).value().parse::<i32>().unwrap_or(1).clamp(1, 32);
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }).detach();
+        cx.subscribe_in(&rate_input, window, |this, input, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Focus => {
+                    // Defer to the next frame so a click's caret placement
+                    // cannot override the selection.
+                    let input = input.clone();
+                    cx.on_next_frame(window, move |_, window, cx| {
+                        input.update(cx, |state, scx| state.select_all(window, scx));
+                    });
+                }
+                InputEvent::Change => {
+                    this.settings_draft.maximum_download_rate_kbps =
+                        input.read(cx).value().parse::<i32>().unwrap_or(0).clamp(0, 1_000_000);
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }).detach();
+        cx.subscribe_in(&retry_input, window, |this, input, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Focus => {
+                    // Defer to the next frame so a click's caret placement
+                    // cannot override the selection.
+                    let input = input.clone();
+                    cx.on_next_frame(window, move |_, window, cx| {
+                        input.update(cx, |state, scx| state.select_all(window, scx));
+                    });
+                }
+                InputEvent::Change => {
+                    this.settings_draft.auto_retry_count =
+                        input.read(cx).value().parse::<i32>().unwrap_or(0).clamp(0, 10);
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }).detach();
+
         Self {
             runtime,
             url_input,
@@ -66,6 +202,12 @@ impl AppView {
             torrent_picker: None,
             confirm_delete: None,
             settings_tab: 0,
+            table,
+            table_widths,
+            downloads_input,
+            fragments_input,
+            rate_input,
+            retry_input,
         }
     }
 
@@ -75,6 +217,41 @@ impl AppView {
 
     /// Engine status/speed text is plain English; resolve it at render time.
     fn tr_status(&self, text: &str) -> String { self.runtime.localization.translate_text(text) }
+
+    /// Re-read the store into the table's view-local snapshot after a change.
+    fn refresh_table(&self, cx: &mut Context<Self>) {
+        self.table.update(cx, |state, cx| {
+            state.delegate_mut().refresh();
+            cx.notify();
+        });
+    }
+
+    /// Column headers are cached in the delegate, so a language switch must
+    /// re-translate them rather than rebuilding the table state.
+    fn refresh_table_language(&self, cx: &mut Context<Self>) {
+        self.table.update(cx, |state, cx| {
+            state.delegate_mut().refresh_language();
+            cx.notify();
+        });
+    }
+
+    /// Keep the number fields in step with the draft when the dialog opens or
+    /// is cancelled; their change events then keep the draft current while open.
+    fn sync_number_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.settings_draft.clone();
+        self.downloads_input.update(cx, |state, scx| {
+            state.set_value(draft.maximum_concurrent_downloads.to_string(), window, scx)
+        });
+        self.fragments_input.update(cx, |state, scx| {
+            state.set_value(draft.concurrent_fragments.to_string(), window, scx)
+        });
+        self.rate_input.update(cx, |state, scx| {
+            state.set_value(draft.maximum_download_rate_kbps.to_string(), window, scx)
+        });
+        self.retry_input.update(cx, |state, scx| {
+            state.set_value(draft.auto_retry_count.to_string(), window, scx)
+        });
+    }
 
     /// InputState caches its placeholder, so a live language switch must push
     /// the translated placeholder into the input explicitly.
@@ -100,6 +277,7 @@ impl AppView {
         self.settings_dirty = true;
         self.settings_open = false;
         apply_language(&self.runtime.localization, &original.language, cx);
+        self.refresh_table_language(cx);
         apply_theme(&original.app_theme, cx);
         self.update_placeholder(window, cx);
         self.status = self.tr("main.settingsCancelled");
@@ -109,9 +287,13 @@ impl AppView {
 
     pub fn handle_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
         match event {
-            UiEvent::ItemUpdated(_) => cx.notify(),
+            UiEvent::ItemUpdated(_) => {
+                self.refresh_table(cx);
+                cx.notify();
+            }
             UiEvent::DownloadsChanged => {
                 model::save_history(&self.snapshot_items());
+                self.refresh_table(cx);
                 cx.notify();
             }
             UiEvent::Status(text) => { self.status = self.tr_status(&text); cx.notify(); }
@@ -122,11 +304,13 @@ impl AppView {
                     self.status = self.fmt("main.completedStatus", &[&name]);
                 }
                 model::save_history(&self.snapshot_items());
+                self.refresh_table(cx);
                 cx.notify();
             }
             UiEvent::Failed(_) => {
                 self.status = self.tr("main.failedStatus");
                 model::save_history(&self.snapshot_items());
+                self.refresh_table(cx);
                 cx.notify();
             }
             UiEvent::BridgeDownload { item, prompt } => {
@@ -142,6 +326,7 @@ impl AppView {
                     self.runtime.engine.start(&item.id);
                     model::save_history(&self.snapshot_items());
                 }
+                self.refresh_table(cx);
                 cx.notify();
             }
             UiEvent::TrayExit => {
@@ -182,14 +367,6 @@ impl AppView {
         cx.notify();
     }
 
-    fn toggle_pause(&self, id: &str) {
-        let status = self.runtime.store.find(id).map(|i| i.lock().status);
-        match status {
-            Some(DownloadStatus::Downloading) | Some(DownloadStatus::Queued) => self.runtime.engine.pause(id),
-            _ => self.runtime.engine.resume(id),
-        }
-    }
-
     fn remove_selected(&mut self) {
         let ids: Vec<String> = self.runtime.store.list().iter()
             .filter(|i| i.lock().selected).map(|i| i.lock().id.clone()).collect();
@@ -224,6 +401,7 @@ impl AppView {
         *self.runtime.settings.lock() = draft.clone();
         draft.save();
         apply_language(&self.runtime.localization, &draft.language, cx);
+        self.refresh_table_language(cx);
         apply_theme(&draft.app_theme, cx);
         self.update_placeholder(window, cx);
         self.settings_open = false;
@@ -265,6 +443,7 @@ fn theme_selected(_value: &str, this: &mut AppView, _window: &mut Window, cx: &m
 fn language_selected(_value: &str, this: &mut AppView, window: &mut Window, cx: &mut Context<AppView>) {
     let lang = this.settings_draft.language.clone();
     apply_language(&this.runtime.localization, &lang, cx);
+    this.refresh_table_language(cx);
     this.update_placeholder(window, cx);
 }
 
@@ -306,7 +485,16 @@ impl AppView {
             .child(Label::new(self.tr("app.title")).text_lg())
             .child(Label::new(self.fmt("main.version", &["26.4.5"])).text_xs().text_color(theme.muted_foreground))
             .child(div().flex_1())
-            .child(Input::new(&self.url_input).w(px(360.)))
+            // Natural alignment: Arabic starts at the right edge, Latin URLs
+            // stay left. BiDi levels come from the fork's gpui-bidi layer.
+            .child(Input::new(&self.url_input).w(px(360.)).text_align({
+                let value = self.url_input.read(cx).value();
+                if value.is_empty() {
+                    natural_text_align(&self.tr("main.urlPlaceholder"))
+                } else {
+                    natural_text_align(&value)
+                }
+            }))
             .child(Button::new("add-download").primary().label(self.tr("main.add"))
                 .on_click(cx.listener(|this, _, window, cx| this.add_url(window, cx))))
             .child(Button::new("open-folder").label(self.tr("main.openFolder"))
@@ -347,62 +535,15 @@ impl AppView {
 
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let items = self.runtime.store.list();
-        let mut list = div().flex().flex_col().flex_1().p_4().gap_2();
-        if items.is_empty() {
-            list = list.child(
-                div().flex_1().items_center().justify_center().py_16()
-                    .child(Label::new(self.tr("main.listEmptyHint"))
-                        .text_color(theme.muted_foreground))
-            );
+        if self.runtime.store.list().is_empty() {
+            return div().flex_1().min_h_0().items_center().justify_center().py_16()
+                .child(Label::new(self.tr("main.listEmptyHint"))
+                    .text_color(theme.muted_foreground))
+                .into_any_element();
         }
-        for item in items {
-            list = list.child(self.render_card(&item, cx));
-        }
-        list.into_any_element()
-    }
-
-    fn render_card(&self, item: &std::sync::Arc<parking_lot::Mutex<DownloadItem>>, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let snapshot = item.lock().clone();
-        let id = snapshot.id.clone();
-        let selected = snapshot.selected;
-        let mut card = div().p_3().rounded_lg().border_1()
-            .border_color(if selected { theme.accent } else { theme.border })
-            .bg(theme.background)
-            .flex().flex_col().gap_2()
-            .child(
-                div().flex_row_dir(cx).gap_2()
-                    .child(Checkbox::new(format!("select-{}", id)).checked(selected)
-                        .on_change(cx.listener({
-                            let store = self.runtime.store.clone();
-                            let id = id.clone();
-                            move |_this, v: &bool, _, cx| {
-                                if let Some(i) = store.find(&id) { i.lock().selected = *v; }
-                                cx.notify();
-                            }
-                        })))
-                    .child(Label::new(&snapshot.title).flex_1().id(format!("title-{}", id)))
-                    .child(Label::new(self.tr_status(&snapshot.speed_text)).text_sm().text_color(theme.accent).id(format!("speed-{}", id)))
-            )
-            .child(Progress::new(format!("progress-{}", id)).value(snapshot.progress as f32))
-            .child(
-                div().flex_row_dir(cx).gap_3()
-                    .child(Label::new(self.tr_status(&snapshot.status_text)).text_sm().flex_1().text_color(theme.muted_foreground).id(format!("status-{}", id)))
-                    .child(Label::new(format!("{} • {}", snapshot.size_text, snapshot.eta_text)).text_xs().text_color(theme.muted_foreground).id(format!("size-{}", id)))
-            );
-        if snapshot.status != DownloadStatus::Completed {
-            let action = snapshot.action_glyph().to_string();
-            card = card.child(
-                div().flex_row_dir(cx).justify_flex_end()
-                    .child(Button::new(format!("toggle-{}", id)).label(action)
-                        .on_click(cx.listener({
-                            let id2 = id.clone();
-                            move |this, _, _, _| this.toggle_pause(&id2)
-                        })))
-            );
-        }
-        card.into_any_element()
+        div().flex_1().min_h_0().px_4().pb_4()
+            .child(DataTable::new(&self.table).with_size(px(32.)).stripe(false).bordered(false))
+            .into_any_element()
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -413,11 +554,454 @@ impl AppView {
     }
 }
 
+/// View-local data source for the downloads table. The store owns the
+/// downloads; this delegate owns only the sorted snapshot, column geometry,
+/// and cell presentation.
+struct DownloadsDelegate {
+    runtime: AppRuntime,
+    items: Vec<Arc<Mutex<DownloadItem>>>,
+    columns: Vec<Column>,
+    widths: Arc<Mutex<Vec<Pixels>>>,
+    sort_ix: usize,
+    sort_desc: bool,
+}
+
+impl DownloadsDelegate {
+    fn new(runtime: AppRuntime, cx: &mut App) -> Self {
+        let tr = |key: &str| runtime.localization.get(key);
+        let make = |key: &str, name: String, width: f32, sortable: bool, right: bool| {
+            let mut column = Column::new(key, name)
+                .width(px(width)).min_width(px(80.)).resizable(true).selectable(false);
+            if sortable { column = column.sortable(); }
+            if right { column = column.text_right(); }
+            column
+        };
+        let columns = vec![
+            make("select", String::new(), 56., false, false),
+            make("name", tr("table.fileName"), 300., true, false),
+            make("folder", tr("table.folder"), 120., true, false),
+            make("size", tr("table.size"), 220., true, true),
+            make("progress", tr("table.progress"), 150., true, false),
+            make("speed", tr("table.speed"), 130., true, true),
+            make("eta", tr("table.eta"), 110., true, false),
+            make("status", tr("table.status"), 280., true, false),
+            make("added", tr("table.dateAdded"), 210., true, false).descending(),
+            make("actions", tr("table.actions"), 130., false, true),
+        ];
+        let mut delegate = Self {
+            runtime,
+            items: Vec::new(),
+            columns,
+            widths: Arc::new(Mutex::new(Vec::new())),
+            sort_ix: 8,
+            sort_desc: true,
+        };
+        let _ = cx;
+        delegate.refresh();
+        delegate
+    }
+
+    fn refresh(&mut self) {
+        self.items = self.runtime.store.list();
+        self.apply_sort();
+    }
+
+    /// Re-translate cached header names after a language switch. Keys stay
+    /// stable, so sorting, resizing, and selection are unaffected.
+    fn refresh_language(&mut self) {
+        let loc = self.runtime.localization.clone();
+        const KEYS: [&str; 10] = [
+            "", "table.fileName", "table.folder", "table.size", "table.progress",
+            "table.speed", "table.eta", "table.status", "table.dateAdded", "table.actions",
+        ];
+        for (column, key) in self.columns.iter_mut().zip(KEYS) {
+            column.name = if key.is_empty() { "".into() } else { loc.get(key).into() };
+        }
+    }
+
+    fn snapshot(&self, row_ix: usize) -> Option<DownloadItem> {
+        self.items.get(row_ix).map(|item| item.lock().clone())
+    }
+
+    /// Display name: finished files show the name on disk, active ones the
+    /// title they were started with.
+    fn file_name(item: &DownloadItem) -> String {
+        if !item.save_path.is_empty() {
+            if let Some(name) = std::path::Path::new(&item.save_path).file_name() {
+                let name = name.to_string_lossy().into_owned();
+                if !name.is_empty() { return name; }
+            }
+        }
+        item.title.clone()
+    }
+
+    fn folder_name(item: &DownloadItem, default_folder: &str) -> String {
+        if !item.target_folder.is_empty() { return item.target_folder.clone(); }
+        if !item.save_path.is_empty() {
+            if let Some(parent) = std::path::Path::new(&item.save_path).parent() {
+                let folder = parent.to_string_lossy().into_owned();
+                if !folder.is_empty() { return folder; }
+            }
+        }
+        default_folder.to_string()
+    }
+
+    /// Only the directory name reads well in a narrow, scannable column.
+    fn folder_label(item: &DownloadItem, default_folder: &str) -> String {
+        let folder = Self::folder_name(item, default_folder);
+        std::path::Path::new(&folder)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(folder)
+    }
+
+    /// Width of a single line as drawn with the current theme font, used to
+    /// reserve exactly the space a label needs inside a cell.
+    fn text_width(&self, text: &str, window: &mut Window, cx: &mut App) -> Pixels {
+        let run = TextRun {
+            len: text.len(),
+            font: Font::default(),
+            color: cx.theme().foreground,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window.text_system()
+            .shape_line(text.into(), cx.theme().font_size, &[run], None)
+            .width
+    }
+
+    fn added_label(item: &DownloadItem) -> String {
+        match chrono::DateTime::parse_from_rfc3339(&item.created_at) {
+            Ok(date) => date.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S").to_string(),
+            Err(_) => item.created_at.clone(),
+        }
+    }
+
+    /// First number plus unit in a display string ("8.4 MB/s" → 8.4e6).
+    fn parse_amount(text: &str) -> f64 {
+        let number: f64 = text
+            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .find(|part| !part.is_empty())
+            .and_then(|part| part.parse().ok())
+            .unwrap_or(0.0);
+        let upper = text.to_ascii_uppercase();
+        if upper.contains("GB") { number * 1_000_000_000.0 }
+        else if upper.contains("MB") { number * 1_000_000.0 }
+        else if upper.contains("KB") { number * 1_000.0 }
+        else { number }
+    }
+
+    /// Plain text for a cell, reused by sorting, measuring, and a11y labels.
+    fn cell_text(&self, row_ix: usize, key: &str) -> String {
+        let Some(item) = self.snapshot(row_ix) else { return String::new() };
+        let loc = &self.runtime.localization;
+        let folder = self.runtime.settings.lock().download_folder.clone();
+        match key {
+            "select" => String::new(),
+            "name" => Self::file_name(&item),
+            "folder" => Self::folder_label(&item, &folder),
+            "size" => item.size_text.clone(),
+            "progress" => format!("{:.0}%", item.progress),
+            "speed" => loc.translate_text(&item.speed_text),
+            "eta" => loc.translate_text(&item.eta_text),
+            "status" => if item.status == DownloadStatus::Completed {
+                loc.get("download.completed")
+            } else {
+                loc.translate_text(&item.status_text)
+            },
+            "added" => Self::added_label(&item),
+            "actions" => if item.status != DownloadStatus::Completed {
+                item.action_glyph().to_string()
+            } else {
+                String::new()
+            },
+            _ => String::new(),
+        }
+    }
+
+    /// Sort the view-local copy; the store's order is never touched.
+    fn apply_sort(&mut self) {
+        let ix = self.sort_ix;
+        let descending = self.sort_desc;
+        let default_folder = self.runtime.settings.lock().download_folder.clone();
+        let loc = self.runtime.localization.clone();
+        self.items.sort_by(|a, b| {
+            if Arc::ptr_eq(a, b) { return std::cmp::Ordering::Equal; }
+            let av = a.lock();
+            let bv = b.lock();
+            let order = match ix {
+                1 => Self::file_name(&av).cmp(&Self::file_name(&bv)),
+                2 => Self::folder_label(&av, &default_folder)
+                    .cmp(&Self::folder_label(&bv, &default_folder)),
+                3 => {
+                    let size = |item: &DownloadItem| if item.expected_bytes > 0 {
+                        item.expected_bytes as f64
+                    } else {
+                        Self::parse_amount(&item.size_text)
+                    };
+                    size(&av).partial_cmp(&size(&bv)).unwrap_or(std::cmp::Ordering::Equal)
+                }
+                4 => av.progress.partial_cmp(&bv.progress).unwrap_or(std::cmp::Ordering::Equal),
+                5 => Self::parse_amount(&loc.translate_text(&av.speed_text))
+                    .partial_cmp(&Self::parse_amount(&loc.translate_text(&bv.speed_text)))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                6 => loc.translate_text(&av.eta_text).cmp(&loc.translate_text(&bv.eta_text)),
+                7 => (av.status as u8).cmp(&(bv.status as u8)),
+                8 => {
+                    let added = |item: &DownloadItem| chrono::DateTime::parse_from_rfc3339(&item.created_at)
+                        .map(|date| date.timestamp()).unwrap_or(0);
+                    added(&av).cmp(&added(&bv))
+                }
+                _ => std::cmp::Ordering::Equal,
+            };
+            let order = order
+                .then_with(|| av.created_at.cmp(&bv.created_at))
+                .then_with(|| av.id.cmp(&bv.id));
+            if descending { order.reverse() } else { order }
+        });
+    }
+
+    /// One menu definition shared by the three-dot button and right-click.
+    fn row_menu(&self, item: &DownloadItem) -> RowMenuSpec {
+        let loc = &self.runtime.localization;
+        RowMenuSpec {
+            runtime: self.runtime.clone(),
+            id: item.id.clone(),
+            folder: Self::folder_name(item, &self.runtime.settings.lock().download_folder),
+            can_pause: item.status != DownloadStatus::Completed,
+            toggle: loc.get(if item.status.is_active() { "row.pause" } else { "row.resume" }),
+            open: loc.get("row.openFolder"),
+            remove: loc.get("row.remove"),
+        }
+    }
+}
+
+/// Captured, cloneable description of a row's menu, independent of the
+/// context that happens to open it (button or right-click).
+#[derive(Clone)]
+struct RowMenuSpec {
+    runtime: AppRuntime,
+    id: String,
+    folder: String,
+    can_pause: bool,
+    toggle: String,
+    open: String,
+    remove: String,
+}
+
+impl RowMenuSpec {
+    fn apply(self, mut menu: PopupMenu) -> PopupMenu {
+        if self.can_pause {
+            let id = self.id.clone();
+            let runtime = self.runtime.clone();
+            menu = menu.item(PopupMenuItem::new(self.toggle).on_click(move |_, _, _| {
+                if let Some(item) = runtime.store.find(&id) {
+                    if item.lock().status.is_active() { runtime.engine.pause(&id); }
+                    else { runtime.engine.resume(&id); }
+                }
+            }));
+        }
+        let folder = self.folder.clone();
+        menu = menu.item(PopupMenuItem::new(self.open).on_click(move |_, _, _| {
+            #[cfg(target_os = "windows")]
+            std::process::Command::new("explorer.exe").arg(&folder).spawn().ok();
+            #[cfg(not(target_os = "windows"))]
+            let _ = &folder;
+        }));
+        menu = menu.separator();
+        let id = self.id.clone();
+        let runtime = self.runtime.clone();
+        menu.item(PopupMenuItem::new(self.remove).on_click(move |_, _, _| {
+            let _ = runtime.engine.tx.send(EngineCommand::Remove(id.clone()));
+        }))
+    }
+}
+
+impl TableDelegate for DownloadsDelegate {
+    fn columns_count(&self, _cx: &App) -> usize { self.columns.len() }
+
+    fn rows_count(&self, _cx: &App) -> usize { self.items.len() }
+
+    fn column(&self, col_ix: usize, _cx: &App) -> Column {
+        self.columns[col_ix].clone()
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        self.sort_ix = col_ix;
+        self.sort_desc = match sort {
+            ColumnSort::Descending => true,
+            ColumnSort::Ascending => false,
+            // Text columns start A→Z; numbers and dates start largest first.
+            ColumnSort::Default => !matches!(col_ix, 1 | 2 | 7),
+        };
+        self.apply_sort();
+        cx.notify();
+    }
+
+    /// Double-clicking a column's resize handle fits it to its widest cell.
+    fn fit_column(
+        &mut self,
+        col_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Option<Pixels> {
+        let key = self.columns.get(col_ix)?.key.to_string();
+        let font_size = cx.theme().font_size;
+        let color = cx.theme().foreground;
+        let mut widest = px(0.);
+        let mut measure = |text: &str| {
+            let run = TextRun {
+                len: text.len(),
+                font: Font::default(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line(text.into(), font_size, &[run], None);
+            widest = widest.max(line.width);
+        };
+        measure(&self.columns[col_ix].name);
+        for row in 0..self.items.len() {
+            measure(&self.cell_text(row, &key));
+        }
+        Some(widest + px(16.))
+    }
+
+    fn render_tr(&mut self, row_ix: usize, _window: &mut Window, cx: &mut Context<TableState<Self>>) -> Stateful<Div> {
+        let item = self.snapshot(row_ix);
+        let id = item.as_ref().map(|i| i.id.clone()).unwrap_or_default();
+        let selected = item.map(|i| i.selected).unwrap_or(false);
+        // DataTable owns row hover styling; only selection is ours to add.
+        div().id(format!("wrench-row-{}", id))
+            .when(selected, |this| this.bg(cx.theme().table_active))
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        if let Some(item) = self.snapshot(row_ix) {
+            self.row_menu(&item).apply(menu)
+        } else {
+            menu
+        }
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _cx: &App) -> Option<SharedString> {
+        self.columns.get(col_ix).map(|column| self.cell_text(row_ix, &column.key).into())
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let Some(snapshot) = self.snapshot(row_ix) else { return div().into_any_element() };
+        let key = self.columns[col_ix].key.to_string();
+        let id = snapshot.id.clone();
+        let cell: AnyElement = match key.as_str() {
+            "select" => Checkbox::new(format!("select-{}", id)).checked(snapshot.selected)
+                .on_change(cx.listener({
+                    let store = self.runtime.store.clone();
+                    let id = id.clone();
+                    move |_, selected: &bool, _, cx| {
+                        if let Some(item) = store.find(&id) { item.lock().selected = *selected; }
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
+            "name" => Label::new(Self::file_name(&snapshot)).truncate()
+                .id(format!("title-{}", id)).into_any_element(),
+            "folder" => {
+                let folder = self.runtime.settings.lock().download_folder.clone();
+                Label::new(Self::folder_label(&snapshot, &folder)).text_sm()
+                    .id(format!("folder-{}", id)).into_any_element()
+            }
+            "size" => Label::new(&snapshot.size_text).text_sm().whitespace_nowrap()
+                .id(format!("size-{}", id)).into_any_element(),
+            "progress" => {
+                let percent = format!("{:.0}%", snapshot.progress);
+                // Reserve the percentage label and cell padding, then let the
+                // bar take the rest of the current (resizable) column width.
+                let column_width = self.widths.lock().get(col_ix).copied()
+                    .unwrap_or(self.columns[col_ix].width);
+                let reserved = self.text_width(&percent, window, cx) + px(24.);
+                let bar_width = (column_width - reserved).max(px(24.));
+                div().flex_row_dir(cx).items_center().gap_2()
+                    .child(Progress::new(format!("progress-{}", id))
+                        .value(snapshot.progress as f32).w(bar_width))
+                    .child(Label::new(percent).text_xs()
+                        .text_color(theme.muted_foreground).id(format!("percent-{}", id)))
+                    .into_any_element()
+            }
+            "speed" => Label::new(self.runtime.localization.translate_text(&snapshot.speed_text))
+                .text_sm().id(format!("speed-{}", id)).into_any_element(),
+            "eta" => Label::new(self.runtime.localization.translate_text(&snapshot.eta_text))
+                .text_sm().text_color(theme.muted_foreground)
+                .id(format!("eta-{}", id)).into_any_element(),
+            "status" => Label::new(if snapshot.status == DownloadStatus::Completed {
+                self.runtime.localization.get("download.completed")
+            } else {
+                self.runtime.localization.translate_text(&snapshot.status_text)
+            }).text_sm().truncate().id(format!("status-{}", id)).into_any_element(),
+            "added" => Label::new(Self::added_label(&snapshot)).text_sm().whitespace_nowrap()
+                .text_color(theme.muted_foreground).id(format!("added-{}", id)).into_any_element(),
+            "actions" => {
+                let mut actions = div().flex_row_dir(cx).items_center().justify_flex_end().gap_1();
+                if snapshot.status != DownloadStatus::Completed {
+                    actions = actions.child(
+                        Button::new(format!("toggle-{}", id)).label(snapshot.action_glyph().to_string())
+                            .ghost().text_color(theme.foreground)
+                            .on_click(cx.listener({
+                                let runtime = self.runtime.clone();
+                                let id = id.clone();
+                                move |_, _, _, _| {
+                                    if let Some(item) = runtime.store.find(&id) {
+                                        if item.lock().status.is_active() { runtime.engine.pause(&id); }
+                                        else { runtime.engine.resume(&id); }
+                                    }
+                                }
+                            }))
+                    );
+                }
+                actions.child(
+                    Button::new(format!("row-menu-{}", id))
+                        .icon(IconName::Ellipsis)
+                        .tooltip(self.runtime.localization.get("row.more"))
+                        .dropdown_menu({
+                            let spec = self.row_menu(&snapshot);
+                            move |menu, _, _| spec.clone().apply(menu)
+                        })
+                ).into_any_element()
+            }
+            _ => div().into_any_element(),
+        };
+        cell
+    }
+}
+
 impl AppView {
     fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.settings_dirty {
             let folder = self.settings_draft.download_folder.clone();
             self.settings_folder.update(cx, |s, cx| s.set_value(folder, window, cx));
+            self.sync_number_inputs(window, cx);
             self.settings_dirty = false;
         }
         let theme = cx.theme().clone();
@@ -441,15 +1025,11 @@ impl AppView {
             1 => {
                 content = content
                     .child(Label::new(self.tr("settings.downloadLocation")))
-                    .child(Input::new(&self.settings_folder))
-                    .child(self.stepper(&self.tr("settings.maximumDownloads"), self.settings_draft.maximum_concurrent_downloads, 1, 8,
-                        |v, this| this.settings_draft.maximum_concurrent_downloads = v, cx))
-                    .child(self.stepper(&self.tr("settings.parallelFragments"), self.settings_draft.concurrent_fragments, 1, 32,
-                        |v, this| this.settings_draft.concurrent_fragments = v, cx))
-                    .child(self.stepper(&self.tr("settings.maximumRate"), self.settings_draft.maximum_download_rate_kbps, 0, 1_000_000,
-                        |v, this| this.settings_draft.maximum_download_rate_kbps = v, cx))
-                    .child(self.stepper(&self.tr("settings.autoRetry"), self.settings_draft.auto_retry_count, 0, 10,
-                        |v, this| this.settings_draft.auto_retry_count = v, cx))
+                    .child(Input::new(&self.settings_folder).text_align(TextAlign::Left))
+                    .child(self.number_row(self.tr("settings.maximumDownloads"), &self.downloads_input, "", cx))
+                    .child(self.number_row(self.tr("settings.parallelFragments"), &self.fragments_input, "", cx))
+                    .child(self.number_row(self.tr("settings.maximumRate"), &self.rate_input, "KB/s", cx))
+                    .child(self.number_row(self.tr("settings.autoRetry"), &self.retry_input, "", cx))
                     .child(self.choices(&self.tr("settings.defaultQuality"), &["best", "2160p", "1440p", "1080p", "720p", "480p", "360p"],
                         &self.settings_draft.default_quality.clone(), |v, this| this.settings_draft.default_quality = v.to_string(), cx))
                     .child(self.toggle(&self.tr("settings.confirmation"), self.settings_draft.show_download_dialog,
@@ -553,27 +1133,25 @@ impl AppView {
             )
     }
 
-    fn stepper(
+    /// A labelled numeric field: the value can be typed directly or changed
+    /// with the built-in increase/decrease buttons.
+    fn number_row(
         &self,
-        label: &str,
-        value: i32,
-        min: i32,
-        max: i32,
-        setter: fn(i32, &mut Self),
+        label: String,
+        state: &Entity<InputState>,
+        suffix: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let minus = (value - 1).max(min);
-        let plus = (value + 1).min(max);
-        let key_minus = format!("{}-minus", label);
-        let key_plus = format!("{}-plus", label);
-        div().flex_row_dir(cx).items_center().justify_between()
-            .child(Label::new(label).text_sm().id(format!("stepper-label-{}", label)))
-            .child(div().flex_row_dir(cx).items_center().gap_2()
-                .child(Button::new(key_minus).label("−").disabled(value <= min)
-                    .on_click(cx.listener(move |this, _, _, cx| { setter(minus, this); cx.notify(); })))
-                .child(Label::new(value.to_string()).text_sm().id(format!("stepper-value-{}", label)))
-                .child(Button::new(key_plus).label("+").disabled(value >= max)
-                    .on_click(cx.listener(move |this, _, _, cx| { setter(plus, this); cx.notify(); }))))
+        let field = NumberInput::new(state).w_full()
+            .accessibility_label(label.clone());
+        let field = if suffix.is_empty() { field } else {
+            field.suffix(Label::new(suffix.to_string()).text_xs()
+                .text_color(cx.theme().muted_foreground))
+        };
+        // A fixed slot keeps every field the same width even with a suffix.
+        div().flex_row_dir(cx).items_center().justify_between().gap_3()
+            .child(Label::new(label.clone()).text_sm().id(format!("number-label-{}", label)))
+            .child(div().w(px(170.)).child(field))
     }
 
     fn toggle(

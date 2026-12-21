@@ -3,7 +3,7 @@
 use crate::engine::UiEvent;
 use crate::model::{DownloadItem, DownloadStatus};
 use crate::paths;
-use crate::ui::AppRuntime;
+use crate::ui::{AppRuntime, natural_text_align};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
@@ -80,7 +80,10 @@ impl Render for PromptView {
             .flex().flex_col().gap_3()
             .child(Label::new(self.tr("prompt.start")).text_lg())
             .child(Label::new(self.tr("prompt.fileName")).text_sm())
-            .child(Input::new(&self.title_input))
+            .child(Input::new(&self.title_input).text_align({
+                let title = self.title_input.read(cx).value();
+                natural_text_align(&title)
+            }))
             .child(Label::new(self.tr("prompt.url")).text_sm())
             .child(div().max_h(px(90.)).p_2().rounded_md().bg(theme.input_background())
                 .child(Label::new(url).text_sm().text_color(theme.muted_foreground)))
@@ -88,7 +91,7 @@ impl Render for PromptView {
                 .checked(self.playlist)
                 .on_change(cx.listener(|this, v: &bool, _, cx| { this.playlist = *v; cx.notify(); })))
             .child(Label::new(self.tr("prompt.saveFolder")).text_sm())
-            .child(Input::new(&self.folder_input))
+            .child(Input::new(&self.folder_input).text_align(TextAlign::Left))
             .child(Checkbox::new("prompt-later").label(self.tr("prompt.downloadLater"))
                 .checked(self.later)
                 .on_change(cx.listener(|this, v: &bool, _, cx| { this.later = *v; cx.notify(); })))

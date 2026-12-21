@@ -218,11 +218,14 @@ unsafe fn capture_window_state(hwnd: Hwnd, force: bool) {
 unsafe extern "system" fn enum_windows_proc(hwnd: Hwnd, _: isize) -> i32 {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, &mut pid);
-    if pid == TARGET_PID.load(Ordering::Relaxed) && IsWindowVisible(hwnd) != 0 {
+    if pid == TARGET_PID.load(Ordering::Relaxed) {
         let mut r = Rect::default();
         if GetWindowRect(hwnd, &mut r) != 0 {
             let area = ((r.right - r.left) as isize) * ((r.bottom - r.top) as isize);
-            if area > BEST_AREA.load(Ordering::Relaxed) {
+            // Accept hidden windows too: --background startup creates the
+            // main window with show=false, but the tray still needs to
+            // subclass it so "Open app" and close-to-tray work.
+            if area > 0 && area > BEST_AREA.load(Ordering::Relaxed) {
                 BEST_AREA.store(area, Ordering::Relaxed);
                 FOUND_HWND.store(hwnd, Ordering::Relaxed);
             }
@@ -236,11 +239,17 @@ unsafe extern "system" fn main_subclass_proc(hwnd: Hwnd, msg: u32, wp: usize, lp
         capture_window_state(hwnd, false);
     }
     if msg == WM_CLOSE && !EXITING.load(Ordering::Relaxed) {
-        // Save the final placement before hiding to the tray.
+        let close_to_tray = WINDOW_SETTINGS
+            .get()
+            .map(|s| s.lock().close_to_tray)
+            .unwrap_or(true);
+        // Save the final placement before hiding or closing.
         capture_window_state(hwnd, true);
-        // "Close" minimizes to the tray instead of quitting.
-        ShowWindow(hwnd, SW_HIDE);
-        return 0;
+        if close_to_tray {
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+        }
+        // close_to_tray is off: let the window close normally.
     }
     let prev = ORIGINAL_PROC.load(Ordering::Relaxed);
     if prev == 0 { DefWindowProcW(hwnd, msg, wp, lp) } else { CallWindowProcW(prev, hwnd, msg, wp, lp) }

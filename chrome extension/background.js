@@ -693,7 +693,10 @@ async function collectFreshSessionCookies(payload) {
   payload.cookies = Array.from(uniqueCookies.values()).slice(0, 100).map(c => ({
     name: c.name || "",
     value: c.value || "",
-    domain: (c.domain || "").replace(/^\./, ""),
+    // Keep the browser's leading dot: it is what marks a domain cookie in
+    // the Netscape jar. Stripping it turns it into a host-only cookie and
+    // yt-dlp will not send it to www.youtube.com.
+    domain: c.domain || "",
     path: c.path || "/",
     secure: !!c.secure,
     expiry: c.expirationDate ? Math.floor(c.expirationDate) : 0

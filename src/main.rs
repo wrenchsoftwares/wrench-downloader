@@ -115,7 +115,7 @@ fn main() -> anyhow::Result<()> {
                 let url_placeholder = runtime.localization.get("main.urlPlaceholder");
                 let url_input = cx.new(|cx| InputState::new(window, cx).placeholder(url_placeholder));
                 let settings_folder = cx.new(|cx| InputState::new(window, cx));
-                let view = cx.new(|_| ui::AppView::new(runtime, url_input, settings_folder));
+                let view = cx.new(|cx| ui::AppView::new(runtime, url_input, settings_folder, window, cx));
 
                 // Relay engine events onto the UI thread.
                 let weak = view.downgrade();

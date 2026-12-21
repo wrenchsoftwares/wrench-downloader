@@ -286,6 +286,9 @@ fn common_args(
     ];
     // Required for YouTube's JS challenge solver.
     a.extend(["--remote-components".into(), "ejs:github".into()]);
+    // mweb with a PO-token provider is the current workaround for clients
+    // whose formats are otherwise withheld; defaults remain in the list.
+    a.extend(["--extractor-args".into(), "youtube:player_client=default,mweb".into()]);
 
     if item.quality == "audio" {
         a.extend(["-f".into(), "bestaudio/best".into(),
@@ -431,9 +434,10 @@ pub async fn ytdlp_download(
     let cookie_arg = |jar: &Option<PathBuf>| -> Vec<String> {
         jar.as_ref().map(|p| vec!["--cookies".into(), p.to_string_lossy().into_owned()]).unwrap_or_default()
     };
-    // Fresh cookies captured by the browser extension are the primary session
-    // source. Attach them to every attempt; only fall back to
-    // --cookies-from-browser when the extension supplied none.
+    // First attempt must look anonymous: captured cookies are retry ammo,
+    // not the default. YouTube in particular can return a storyboard-only
+    // format list when a stale or bot-flagged session is attached, while the
+    // same page resolves normally without cookies.
     let has_jar = jar.is_some();
     let mut plan: Vec<(String, Vec<String>)> = Vec::new();
     if challenge_jar.is_some() {
@@ -443,8 +447,12 @@ pub async fn ytdlp_download(
         }
     }
     for url in candidates.iter() {
-        let cargs = if has_jar { cookie_arg(&jar) } else { Vec::new() };
-        plan.push((url.clone(), cargs));
+        plan.push((url.clone(), Vec::new()));
+        if has_jar {
+            plan.push((url.clone(), cookie_arg(&jar)));
+        } else {
+            plan.push((url.clone(), vec!["--cookies-from-browser".into(), "chrome".into()]));
+        }
     }
     if plan.is_empty() { anyhow::bail!("no candidate URLs"); }
 
@@ -471,7 +479,8 @@ pub async fn ytdlp_download(
         });
 
         let started = Instant::now();
-        crate::paths::log_line(&format!("yt-dlp start attempt {} cookies={}", idx + 1, has_jar));
+        crate::paths::log_line(&format!("yt-dlp start attempt {} cookies={}",
+            idx + 1, !cookie_args.is_empty()));
         let output = run_ytdlp_streaming(&ytdlp, &args, Duration::from_secs(3600), Some(&token), store, ui, id).await;
         crate::paths::log_line(&format!("yt-dlp attempt {} finished in {:.1}s", idx + 1, started.elapsed().as_secs_f64()));
         let output = match output {
@@ -496,6 +505,13 @@ pub async fn ytdlp_download(
         for line in stderr.lines() {
             if line.contains("ERROR:") { last_error = line.trim().to_string(); }
         }
+        if !last_error.is_empty() {
+            // Log the reason for a failed item, never the cookie values or
+            // signed query strings that can appear in a URL.
+            let reason = last_error.split('?').next().unwrap_or(&last_error);
+            crate::paths::log_line(&format!("yt-dlp attempt {} failed: {}",
+                idx + 1, reason.chars().take(300).collect::<String>()));
+        }
 
         let finished = find_finished_file(&parts, &title);
         let success = output.status.success() || finished.as_ref().map(|p| std::fs::metadata(p).map(|m| m.len() > 1024 * 1024).unwrap_or(false)).unwrap_or(false);
@@ -514,19 +530,19 @@ pub async fn ytdlp_download(
             anyhow::bail!("link expired");
         }
         if is_gated_error(&error_text) {
-            if has_jar {
-                // The extension already gave us fresh session cookies. Do not
-                // probe other browsers (chrome/edge/brave) - that is both slow
-                // and wrong when the click happened in Chrome.
+            if !cookie_args.is_empty() {
+                // The attempt already carried fresh session cookies (or a
+                // browser fallback), so retrying more sessions will not help.
+                let lower = error_text.to_ascii_lowercase();
+                if lower.contains("age-verification") || lower.contains("age verification") {
+                    anyhow::bail!("YouTube account is not age-verified: verify your age in Chrome, refresh the video tab, then retry");
+                }
                 anyhow::bail!("login or age gate with fresh browser cookies - verify the account in Chrome and retry");
             }
-            if cookie_args.is_empty() {
-                for browser in ["chrome", "edge"] {
-                    plan.push((item.page_url.clone(), vec!["--cookies-from-browser".into(), browser.into()]));
-                }
-                idx += 1;
-                continue;
-            }
+            // Anonymous hit an age/login gate: the next plan entry carries the
+            // extension's fresh login cookies, which are required here.
+            idx += 1;
+            continue;
         }
         if is_rate_limit(&error_text) && idx < plan.len() - 1 {
             update(store, ui, id, |i| i.status_text = "Rate limited, retrying...".into());
@@ -668,6 +684,41 @@ pub async fn sabr_download(
 // Extension-resolved playback (direct signed URL with live browser headers)
 // ---------------------------------------------------------------------------
 
+/// googlevideo authorizes a logged-in session with SAPISIDHASH, not with
+/// youtube.com cookies. Ported from the C# engine (branch 26.2.x), where this
+/// is what let the browser's already-played bytes be downloaded directly.
+fn sapisid_auth(item: &DownloadItem, url: &str) -> Option<(String, &'static str)> {
+    let host = reqwest::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+    if host != "googlevideo.com" && !host.ends_with(".googlevideo.com") { return None; }
+    let cookies = item.cookies.as_ref()?;
+    let sapisid = cookies
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case("__Secure-3PAPISID"))
+        .or_else(|| cookies.iter().find(|c| c.name.eq_ignore_ascii_case("SAPISID")))
+        .map(|c| c.value.trim().to_string())?;
+    if sapisid.is_empty() { return None; }
+    const ORIGIN: &str = "https://www.youtube.com";
+    let timestamp = chrono::Utc::now().timestamp();
+    let mut sha = sha1_smol::Sha1::new();
+    sha.update(format!("{} {} {}", timestamp, sapisid, ORIGIN).as_bytes());
+    Some((format!("SAPISIDHASH {}_{}", timestamp, sha.digest()), ORIGIN))
+}
+
+/// Browser-minted attestation harvested by the extension must ride with the
+/// captured URL; without it googlevideo serves a sign-in shell instead of the
+/// stream the browser already played.
+fn with_pot(item: &DownloadItem, url: &str) -> String {
+    if item.po_token.trim().is_empty() || url.to_ascii_lowercase().contains("pot=") {
+        return url.to_string();
+    }
+    let token: String = item.po_token.trim().chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if token.is_empty() { return url.to_string(); }
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{}{}pot={}", url, separator, token)
+}
+
 fn client_with_item_headers(item: &DownloadItem) -> anyhow::Result<reqwest::Client> {
     let mut headers = reqwest::header::HeaderMap::new();
     for (k, v) in &item.stream_headers {
@@ -695,6 +746,11 @@ async fn fetch_track(
     let cookie = util::build_cookie_header(item.cookies.as_ref(), url);
     if !cookie.is_empty() {
         request = request.header(reqwest::header::COOKIE, cookie);
+    }
+    if let Some((authorization, origin)) = sapisid_auth(item, url) {
+        request = request
+            .header(reqwest::header::AUTHORIZATION, authorization)
+            .header(reqwest::header::ORIGIN, origin);
     }
     let response = request.send().await?;
     if response.status().as_u16() == 410 { anyhow::bail!("link expired"); }
@@ -730,13 +786,15 @@ pub async fn extension_resolved_download(
     update(store, ui, id, |i| i.status_text = "Downloading captured stream...".into());
 
     let video_path = parts.join("video.mp4");
-    let written = fetch_track(&client, &item.url, &item, &video_path, &token).await?;
+    let video_url = with_pot(&item, &item.url);
+    let written = fetch_track(&client, &video_url, &item, &video_path, &token).await?;
     if written < 256 * 1024 { anyhow::bail!("stream too small ({} bytes)", written); }
 
     let mut final_source = video_path.clone();
     if !item.audio_url.is_empty() {
         let audio_path = parts.join("audio.m4a");
-        match fetch_track(&client, &item.audio_url, &item, &audio_path, &token).await {
+        let audio_url = with_pot(&item, &item.audio_url);
+        match fetch_track(&client, &audio_url, &item, &audio_path, &token).await {
             Ok(n) if n >= 16 * 1024 => {
                 let (_, ffmpeg, _) = tools();
                 let output = parts.join("muxed.mp4");

@@ -43,6 +43,7 @@ chrono = { version = "0.4", features = ["serde"] }
 parking_lot = "0.12"
 dashmap = "6"
 regex = "1"
+sha1_smol = "1"
 tempfile = "3"
 shell-words = "1"
 async-trait = "0.1"
@@ -53,6 +54,11 @@ arboard = "3"
 # detects RTL text and sets DWRITE_READING_DIRECTION_RIGHT_TO_LEFT.
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+# Godot-style BiDi from the fork's 0.10-compatible branch. This gpui-base
+# routes Input caret/selection/click mapping through the vendored gpui-bidi
+# crate (visual + logical glyph tables, UAX #9 levels), which fixes Arabic
+# and mixed Arabic/English text editing.
+gpui-base = { path = "vendor/gpui-base" }
 
 [profile.release]
 opt-level = 3

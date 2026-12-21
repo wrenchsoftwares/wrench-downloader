@@ -357,11 +357,22 @@ impl DownloadItem {
             out.audio_segments = None;
             out.page_url = safe_page_url(&self.page_url);
             out.is_sabr = false;
-            out.requires_fresh_browser_capture = self.status != DownloadStatus::Completed && !self.is_torrent;
-            if out.requires_fresh_browser_capture {
+            // Scrubbing a captured URL does not make a page-based download
+            // unrecoverable: the app re-resolves the page with yt-dlp. Only a
+            // row with no page to resolve from truly needs a browser replay.
+            let page_usable = !out.page_url.is_empty();
+            let unfinished = self.status != DownloadStatus::Completed && !self.is_torrent;
+            out.requires_fresh_browser_capture = unfinished && !page_usable;
+            if unfinished {
                 out.status = DownloadStatus::Paused;
                 out.wait_for_queue_start = false;
-                out.status_text = "Please replay the video in your browser to refresh this link.".into();
+                if page_usable {
+                    out.status_text = "Paused".into();
+                    out.speed_text = default_speed();
+                    out.eta_text = "--".into();
+                } else {
+                    out.status_text = "Please replay the video in your browser to refresh this link.".into();
+                }
             }
         }
         out

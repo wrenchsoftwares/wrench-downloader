@@ -176,5 +176,20 @@
   "download.percentDownloaded": "{0}% تم تنزيله",
   "download.percentOf": "{0}% من {1}",
   "engine.resuming": "جارٍ استئناف التنزيل",
-  "engine.starting": "جارٍ بدء التنزيل"
+  "engine.starting": "جارٍ بدء التنزيل",
+  "table.fileName": "اسم الملف",
+  "table.folder": "المجلد",
+  "table.size": "الحجم",
+  "table.progress": "التقدم",
+  "table.speed": "السرعة",
+  "table.eta": "الوقت المتبقي",
+  "table.status": "الحالة",
+  "table.dateAdded": "تاريخ الإضافة",
+  "table.actions": "الإجراءات",
+  "row.more": "إجراءات إضافية",
+  "row.pause": "إيقاف مؤقت",
+  "row.resume": "استئناف",
+  "row.openFolder": "فتح المجلد",
+  "row.remove": "إزالة من القائمة",
+  "settings.unlimited": "غير محدود"
 }

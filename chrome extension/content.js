@@ -1522,24 +1522,34 @@
         items.some(i => i.quality && /^\d+p$/i.test(i.quality));
       if (hasVideo && /^https?:\/\//i.test(postPageUrl)) {
         const existing = new Set(items.map(i => (i.quality || "").toLowerCase()));
-        [2160, 1440, 1080, 720, 480, 360, 240, 144].forEach(h => {
-          const label = `${h}p`;
-          if (existing.has(label)) return;
-          existing.add(label);
-          items.push({
-            displayName: `${title} - ${label}.mp4`,
-            title: `${title} - ${label}`,
-            quality: label,
-            format: "mp4",
-            url: postPageUrl,
-            pageUrl: postPageUrl,
-            referrer: postPageUrl,
-            userAgent: navigator.userAgent,
-            badge: label.toUpperCase(),
-            sub: "Resolve via app • yt-dlp reads the page formats",
-            viaPage: true
+        // Only invent a ladder when the page/player gave us nothing to work
+        // with. Once real heights are known, advertising 4K on a 720p-only
+        // video would be a made-up quality.
+        const knownHeights = new Set([
+          ...pagePlayerLadder,
+          ...collectEmbeddedQualityLabels(),
+          ...[...existing].map(q => parseInt(q, 10)).filter(h => h >= 144 && h <= 4320)
+        ]);
+        if (knownHeights.size === 0) {
+          [2160, 1440, 1080, 720, 480, 360, 240, 144].forEach(h => {
+            const label = `${h}p`;
+            if (existing.has(label)) return;
+            existing.add(label);
+            items.push({
+              displayName: `${title} - ${label}.mp4`,
+              title: `${title} - ${label}`,
+              quality: label,
+              format: "mp4",
+              url: postPageUrl,
+              pageUrl: postPageUrl,
+              referrer: postPageUrl,
+              userAgent: navigator.userAgent,
+              badge: label.toUpperCase(),
+              sub: "Resolve via app • yt-dlp reads the page formats",
+              viaPage: true
+            });
           });
-        });
+        }
         if (!existing.has("audio")) {
           items.push({
             displayName: `${title} - audio.mp3`,
@@ -1567,6 +1577,10 @@
     items.sort((a, b) => {
       const ha = qualityHeight(a), hb = qualityHeight(b);
       if (ha !== hb) return hb - ha;
+      // A byte-exact captured row outranks a page-resolve target of the same
+      // height: that direct session is what gated videos need.
+      const da = a.viaPage ? 1 : 0, db = b.viaPage ? 1 : 0;
+      if (da !== db) return da - db;
       // For equal/unknown heights keep audio at the very end.
       const aa = String(a.quality || "").toLowerCase() === "audio" ? 1 : 0;
       const ab = String(b.quality || "").toLowerCase() === "audio" ? 1 : 0;

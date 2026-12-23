@@ -1,14 +1,14 @@
-; Wrench Downloader 26.4.6 - Inno Setup 6 installer (Rust / GPUI Kit build).
+; Wrench Downloader 26.5.0 - Inno Setup 6 installer (Rust / GPUI Kit build).
 ;
 ; Stage first:
-;   artifacts\stage\26.4.6\wrench-downloader.exe
-;   artifacts\stage\26.4.6\Languages\*.json
-;   artifacts\stage\26.4.6\chrome extension\*
+;   artifacts\stage\26.5.0\wrench-downloader.exe
+;   artifacts\stage\26.5.0\Languages\*.json
+;   artifacts\stage\26.5.0\chrome extension\*
 ; Then compile:
-;   ISCC.exe /DMyAppVersion=26.4.6 installer\app.iss
+;   ISCC.exe /DMyAppVersion=26.5.0 installer\app.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "26.4.6"
+  #define MyAppVersion "26.5.0"
 #endif
 #define MyAppName "Wrench Downloader"
 #define MyAppExe "wrench-downloader.exe"

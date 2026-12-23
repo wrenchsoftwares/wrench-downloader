@@ -13,7 +13,7 @@
     if (!u || typeof u !== "string") return false;
     return u.includes(".m3u8") || u.includes(".mpd") || u.includes("playlist") ||
       u.includes("master") || u.includes("hls_variant") ||
-      u.includes("manifest.googlevideo.com") || /\/manifest\//i.test(u) ||
+      u.includes("manifest.googlevideo.com") || /\/manifest\/(?:dash|hls|master|playlist)/i.test(u) ||
       isExtensionResolvablePlayback(u);
   }
 

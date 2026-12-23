@@ -10,6 +10,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
+use gpui_kit::prelude::FluentBuilder;
 
 pub struct PromptView {
     runtime: AppRuntime,
@@ -20,6 +21,19 @@ pub struct PromptView {
     later: bool,
 }
 
+/// True only for a YouTube playlist link: `/playlist` with a `list` id, or a
+/// watch/shorts link that carries a `list` query parameter.
+fn is_youtube_playlist_url(item: &DownloadItem) -> bool {
+    let raw = if !item.page_url.is_empty() { &item.page_url } else { &item.url };
+    let Ok(u) = url::Url::parse(raw) else { return false; };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    if host != "youtube.com" && !host.ends_with(".youtube.com") { return false; }
+    let path = u.path().to_ascii_lowercase();
+    let has_list = u.query_pairs().any(|(k, v)| k == "list" && !v.is_empty());
+    if path == "/playlist" || path.starts_with("/playlist/") { return has_list; }
+    has_list && (path.starts_with("/watch") || path.starts_with("/shorts/"))
+}
+
 impl PromptView {
     fn new(
         runtime: AppRuntime,
@@ -27,7 +41,7 @@ impl PromptView {
         title_input: Entity<InputState>,
         folder_input: Entity<InputState>,
     ) -> Self {
-        let playlist = item.download_playlist;
+        let playlist = item.download_playlist && is_youtube_playlist_url(&item);
         let later = item.wait_for_queue_start;
         Self { runtime, item, title_input, folder_input, playlist, later }
     }
@@ -42,7 +56,7 @@ impl PromptView {
         let mut item = self.item.clone();
         if !title.is_empty() { item.title = title; }
         if std::path::Path::new(&folder).is_dir() { item.target_folder = folder; }
-        item.download_playlist = self.playlist;
+        item.download_playlist = self.playlist && is_youtube_playlist_url(&self.item);
         item.wait_for_queue_start = self.later;
         item.scheduled_at = None;
         item.queue_name = "Main queue".into();
@@ -87,9 +101,11 @@ impl Render for PromptView {
             .child(Label::new(self.tr("prompt.url")).text_sm())
             .child(div().max_h(px(90.)).p_2().rounded_md().bg(theme.input_background())
                 .child(Label::new(url).text_sm().text_color(theme.muted_foreground)))
-            .child(Checkbox::new("prompt-playlist").label(self.tr("prompt.playlist"))
-                .checked(self.playlist)
-                .on_change(cx.listener(|this, v: &bool, _, cx| { this.playlist = *v; cx.notify(); })))
+            .when(is_youtube_playlist_url(&self.item), |el| {
+                el.child(Checkbox::new("prompt-playlist").label(self.tr("prompt.playlist"))
+                    .checked(self.playlist)
+                    .on_change(cx.listener(|this, v: &bool, _, cx| { this.playlist = *v; cx.notify(); })))
+            })
             .child(Label::new(self.tr("prompt.saveFolder")).text_sm())
             .child(Input::new(&self.folder_input).text_align(TextAlign::Left))
             .child(Checkbox::new("prompt-later").label(self.tr("prompt.downloadLater"))

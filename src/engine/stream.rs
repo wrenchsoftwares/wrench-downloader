@@ -45,6 +45,21 @@ fn is_expired(msg: &str) -> bool {
     m.contains("410") && (m.contains("gone") || m.contains("unable to download"))
 }
 
+/// A `--cookies-from-browser` failure is not the download error itself.
+/// Chrome cookie decryption often fails on Windows (DPAPI), and that must
+/// not hide the real result from the attempt that had no cookies.
+fn is_cookie_source_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    // Match the tool's own cookie-source failures only. Do not match words
+    // that also appear in normal error hints (for example the Vimeo login
+    // error mentions `--cookies-from-browser`), or the real error is lost.
+    [
+        "failed to decrypt with dpapi", "could not find chrome cookies",
+        "failed to decrypt", "cookie database", "failed to open cookie",
+        "decrypt cookie", "could not find cookies",
+    ].iter().any(|k| m.contains(k))
+}
+
 fn tools() -> (String, String, String) {
     let parts = crate::paths::Paths::get().parts();
     let aria = util::tool_path("aria2c.exe", &[
@@ -134,14 +149,29 @@ pub(crate) async fn run_ytdlp_streaming(
             lines.lock().push(line.to_string());
             let lower = line.to_ascii_lowercase();
 
-            if let Some((pct, speed)) = parse_ytdlp_progress(line) {
+            if let Some((p, _)) = line.split_once("Destination:") {
+                let dest = p.trim().to_string();
+                if !dest.is_empty() {
+                    update(store, ui_tx, id, |i| {
+                        // A new output file starts a fresh progress range.
+                        if !i.save_path.is_empty() && i.save_path != dest {
+                            i.progress = 0.0;
+                        }
+                        i.save_path = dest;
+                    });
+                }
+                return;
+            }
+            if let Some((raw, speed)) = parse_ytdlp_progress(line) {
                 if first_progress {
                     crate::paths::log_line("first live progress update received");
                     first_progress = false;
                 }
+                let pct = overall_progress(line, raw).min(99.0);
                 update(store, ui_tx, id, |i| {
-                    i.progress = pct.min(99.0);
-                    i.status_text = format!("{:.1}% downloaded", pct);
+                    // Progress must never move backwards within one file.
+                    if pct > i.progress { i.progress = pct; }
+                    i.status_text = format!("{:.1}% downloaded", i.progress);
                     if !speed.is_empty() { i.speed_text = speed.clone(); }
                 });
                 return;
@@ -279,7 +309,6 @@ fn common_args(
 ) -> Vec<String> {
     let mut a = vec![
         if item.download_playlist { "--yes-playlist".into() } else { "--no-playlist".into() },
-        "--no-warnings".into(),
         "--retries".into(), "10".into(),
         "--fragment-retries".into(), "10".into(),
         "--progress".into(),
@@ -318,6 +347,19 @@ fn common_args(
     a
 }
 
+/// Override the YouTube player client list for one authenticated attempt.
+/// mweb,default needs a PO token for age-restricted videos; web_creator is
+/// the fallback when mweb returns no usable formats.
+fn common_with_client(args: &[String], player_client: &str) -> Vec<String> {
+    let mut out = args.to_vec();
+    if let Some(pos) = out.iter().position(|a| a == "--extractor-args") {
+        if pos + 1 < out.len() {
+            out[pos + 1] = format!("youtube:player_client={}", player_client);
+        }
+    }
+    out
+}
+
 fn parse_ytdlp_progress(line: &str) -> Option<(f64, String)> {
     let re = Regex::new(r"\[download\]\s+(\d+(?:\.\d+)?)%").ok()?;
     let p = re.captures(line)?.get(1)?.as_str().parse::<f64>().ok()?;
@@ -325,6 +367,24 @@ fn parse_ytdlp_progress(line: &str) -> Option<(f64, String)> {
         .ok().and_then(|r| r.captures(line).map(|c| c[1].to_string()))
         .unwrap_or_default();
     Some((p, speed))
+}
+
+/// Convert a raw yt-dlp progress value to overall progress. Fragment-based
+/// HLS downloads report a per-fragment percent that reaches 100% for every
+/// fragment, so fold `(frag i/N)` into one steady 0-100 range. Other
+/// downloads keep the reported percent.
+fn overall_progress(line: &str, pct: f64) -> f64 {
+    if let Ok(re) = Regex::new(r"\(frag (\d+)/(\d+)\)") {
+        if let Some(c) = re.captures(line) {
+            let idx: f64 = c[1].parse().unwrap_or(0.0);
+            let total: f64 = c[2].parse().unwrap_or(0.0);
+            if idx >= 1.0 && total >= 1.0 {
+                return ((idx - 1.0 + pct / 100.0) / total * 100.0).min(99.0);
+            }
+            return 0.0;
+        }
+    }
+    pct.min(99.0)
 }
 
 fn is_real_media(path: &Path) -> bool {
@@ -439,19 +499,22 @@ pub async fn ytdlp_download(
     // format list when a stale or bot-flagged session is attached, while the
     // same page resolves normally without cookies.
     let has_jar = jar.is_some();
-    let mut plan: Vec<(String, Vec<String>)> = Vec::new();
+    // Third field: player-client override for this attempt. Anonymous attempts
+    // keep the common default list; cookie attempts start with mweb,default
+    // and can fall back once to web_creator when no formats come back.
+    let mut plan: Vec<(String, Vec<String>, Option<&'static str>)> = Vec::new();
     if challenge_jar.is_some() {
-        plan.push((item.page_url.clone(), cookie_arg(&challenge_jar)));
+        plan.push((item.page_url.clone(), cookie_arg(&challenge_jar), Some("mweb,default")));
         if !has_jar {
-            plan.push((item.page_url.clone(), vec!["--cookies-from-browser".into(), "chrome".into()]));
+            plan.push((item.page_url.clone(), vec!["--cookies-from-browser".into(), "chrome".into()], Some("mweb,default")));
         }
     }
     for url in candidates.iter() {
-        plan.push((url.clone(), Vec::new()));
+        plan.push((url.clone(), Vec::new(), None));
         if has_jar {
-            plan.push((url.clone(), cookie_arg(&jar)));
+            plan.push((url.clone(), cookie_arg(&jar), Some("mweb,default")));
         } else {
-            plan.push((url.clone(), vec!["--cookies-from-browser".into(), "chrome".into()]));
+            plan.push((url.clone(), vec!["--cookies-from-browser".into(), "chrome".into()], Some("mweb,default")));
         }
     }
     if plan.is_empty() { anyhow::bail!("no candidate URLs"); }
@@ -459,16 +522,20 @@ pub async fn ytdlp_download(
     let mut circuit: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut last_error = String::new();
     let mut idx = 0usize;
+    let mut embeds_added = false;
 
     while idx < plan.len() {
-        let (url, cookie_args) = plan[idx].clone();
+        let (url, cookie_args, policy) = plan[idx].clone();
         if token.is_cancelled() { anyhow::bail!("cancelled"); }
-        let key = format!("{}|{:?}", url, cookie_args);
+        let key = format!("{}|{:?}|{:?}", url, cookie_args, policy);
         let fails = circuit.entry(key.clone()).or_insert(0);
         if *fails > 3 { idx += 1; continue; }
         *fails += 1;
 
-        let mut args = common.clone();
+        let mut args = match policy {
+            Some(client) if !cookie_args.is_empty() => common_with_client(&common, client),
+            _ => common.clone(),
+        };
         args.extend(cookie_args.clone());
         args.extend(["-P".into(), format!("temp:{}", parts.display()), "-o".into(), template.clone(), url.clone()]);
 
@@ -479,8 +546,8 @@ pub async fn ytdlp_download(
         });
 
         let started = Instant::now();
-        crate::paths::log_line(&format!("yt-dlp start attempt {} cookies={}",
-            idx + 1, !cookie_args.is_empty()));
+        crate::paths::log_line(&format!("yt-dlp start attempt {} cookies={} client={}",
+            idx + 1, !cookie_args.is_empty(), policy.unwrap_or("default")));
         let output = run_ytdlp_streaming(&ytdlp, &args, Duration::from_secs(3600), Some(&token), store, ui, id).await;
         crate::paths::log_line(&format!("yt-dlp attempt {} finished in {:.1}s", idx + 1, started.elapsed().as_secs_f64()));
         let output = match output {
@@ -489,28 +556,43 @@ pub async fn ytdlp_download(
         };
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        for line in stdout.lines() {
-            if let Some((pct, speed)) = parse_ytdlp_progress(line) {
-                update(store, ui, id, |i| {
-                    i.progress = pct.min(99.0);
-                    if !speed.is_empty() { i.speed_text = speed.clone(); }
-                    i.status_text = format!("{:.1}% downloaded", pct);
-                });
-            } else if line.contains("[Merger]") || line.contains("[VideoRemuxer]") || line.contains("Destination:") {
-                if let Some(p) = line.split("Destination:").nth(1).map(|s| s.trim().to_string()) {
-                    update(store, ui, id, |i| i.save_path = p);
-                }
-            }
-        }
+        // Live progress and destination lines are handled while the process
+        // runs; do not replay the collected stdout, or the bar runs again.
+        let mut attempt_error = String::new();
         for line in stderr.lines() {
-            if line.contains("ERROR:") { last_error = line.trim().to_string(); }
+            if line.contains("ERROR:") { attempt_error = line.trim().to_string(); }
         }
-        if !last_error.is_empty() {
+        // Only a real failure replaces the last error; a cookie-source
+        // failure just means this fallback could not run.
+        if !attempt_error.is_empty() && !is_cookie_source_error(&attempt_error) {
+            last_error = attempt_error.clone();
+        }
+        if !attempt_error.is_empty() {
             // Log the reason for a failed item, never the cookie values or
             // signed query strings that can appear in a URL.
-            let reason = last_error.split('?').next().unwrap_or(&last_error);
+            let reason = attempt_error.split('?').next().unwrap_or(&attempt_error);
             crate::paths::log_line(&format!("yt-dlp attempt {} failed: {}",
                 idx + 1, reason.chars().take(300).collect::<String>()));
+            // Short diagnostic lines (warnings, PO token, client, age) find
+            // why an attempt did not produce formats. No URLs or secrets.
+            let mut logged = 0;
+            for line in stderr.lines() {
+                let low = line.to_ascii_lowercase();
+                let is_warning = line.trim_start().to_ascii_lowercase().starts_with("warning:");
+                if !(is_warning || low.contains("po token") || low.contains("client") || low.contains("sabr")
+                    || low.contains("age-verification") || low.contains("age-restricted")) { continue; }
+                // Drop real URLs (signed query strings), keep the rest of the
+                // message (short words like "https formats" must survive).
+                let stripped = Regex::new(r"https?://\S+")
+                    .map(|re| re.replace_all(line, "").into_owned())
+                    .unwrap_or_else(|_| line.to_string());
+                let clean = stripped.trim();
+                if clean.is_empty() { continue; }
+                crate::paths::log_line(&format!("yt-dlp diag: {}",
+                    clean.chars().take(180).collect::<String>()));
+                logged += 1;
+                if logged >= 8 { break; }
+            }
         }
 
         let finished = find_finished_file(&parts, &title);
@@ -521,7 +603,32 @@ pub async fn ytdlp_download(
         }
 
         let error_text = format!("{} {}", stdout, stderr);
-        if error_text.to_ascii_lowercase().contains("aria2c") && aria_active {
+        let lower_error = error_text.to_ascii_lowercase();
+        // DRM-protected media cannot be downloaded; stop and say so plainly.
+        if lower_error.contains("drm protected") {
+            anyhow::bail!("This video is DRM protected and cannot be downloaded");
+        }
+        // The account is signed in but YouTube wants age verification. Stop
+        // and tell the user instead of trying more clients or cookies.
+        if lower_error.contains("account age-verification")
+            || lower_error.contains("age-verification required")
+            || lower_error.contains("age verification required")
+        {
+            anyhow::bail!("YouTube account is not age-verified: verify your age in Chrome, refresh the video tab, then retry");
+        }
+        // Cookie attempts start with mweb,default. If it returns no usable
+        // formats, retry the same session once with web_creator.
+        let no_formats = lower_error.contains("requested format is not available")
+            || lower_error.contains("no video formats found")
+            || lower_error.contains("sorry, this content is age-restricted");
+        if policy == Some("mweb,default") && !cookie_args.is_empty() && no_formats
+            && !plan.iter().any(|(u, c, p)| *p == Some("web_creator") && *u == url && *c == cookie_args)
+        {
+            plan.push((url.clone(), cookie_args.clone(), Some("web_creator")));
+            idx += 1;
+            continue;
+        }
+        if lower_error.contains("aria2c") && aria_active {
             aria_active = false;
             common = common_args(&item, &settings, &ffmpeg, false);
             continue; // retry same URL natively
@@ -530,6 +637,24 @@ pub async fn ytdlp_download(
             anyhow::bail!("link expired");
         }
         if is_gated_error(&error_text) {
+            // A login/age gate on the page itself may still expose a public
+            // embedded player (og:video, iframe, video/source tags). Discover
+            // those structurally once and add them as extra candidates.
+            if !embeds_added {
+                embeds_added = true;
+                let page = if !item.page_url.is_empty() { item.page_url.clone() } else { url.clone() };
+                for e in embedded_player_urls(&page, &item).await {
+                    if e != url && !candidates.contains(&e) {
+                        candidates.push(e.clone());
+                        plan.push((e, Vec::new(), None));
+                    }
+                }
+            }
+            if idx + 1 < plan.len() {
+                // Still have cookie or embedded-player candidates to try.
+                idx += 1;
+                continue;
+            }
             if !cookie_args.is_empty() {
                 // The attempt already carried fresh session cookies (or a
                 // browser fallback), so retrying more sessions will not help.
@@ -539,8 +664,6 @@ pub async fn ytdlp_download(
                 }
                 anyhow::bail!("login or age gate with fresh browser cookies - verify the account in Chrome and retry");
             }
-            // Anonymous hit an age/login gate: the next plan entry carries the
-            // extension's fresh login cookies, which are required here.
             idx += 1;
             continue;
         }
@@ -559,6 +682,75 @@ pub async fn ytdlp_download(
 }
 
 fn output_code_placeholder() -> i32 { 1 }
+
+/// Collect public embedded player URLs from a page's HTML. All matching is
+/// structural: Open Graph / Twitter player meta tags, iframes, and
+/// video/source tags. No host names are matched.
+async fn embedded_player_urls(page_url: &str, item: &DownloadItem) -> Vec<String> {
+    if page_url.is_empty() { return Vec::new(); }
+    let ua = if item.user_agent.is_empty() { util::CHROME_UA } else { item.user_agent.as_str() };
+    let Ok(client) = reqwest::Client::builder().user_agent(ua).build() else { return Vec::new() };
+    let Ok(resp) = client.get(page_url)
+        .header(reqwest::header::REFERER, page_url)
+        .timeout(Duration::from_secs(15))
+        .send().await else { return Vec::new() };
+    if !resp.status().is_success() { return Vec::new(); }
+    let ct = resp.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    if !ct.is_empty() && !ct.contains("html") { return Vec::new(); }
+    let Ok(body) = resp.text().await else { return Vec::new() };
+    let base = url::Url::parse(page_url).ok();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let decoded = raw.trim()
+            .replace("&amp;", "&").replace("\\u0026", "&").replace("\\/", "/");
+        // Must look like a URL. Meta tags in the page carry non-URL values
+        // too (width, height, mime type), and those must not become candidates.
+        let low = decoded.to_ascii_lowercase();
+        let url_like = low.starts_with("http://") || low.starts_with("https://")
+            || low.starts_with("//") || low.starts_with('/');
+        if !url_like || decoded.contains(char::is_whitespace) { return; }
+        let abs = match base.as_ref().and_then(|b| b.join(&decoded).ok()) {
+            Some(v) => v.to_string(),
+            None => decoded,
+        };
+        if abs == page_url || !abs.starts_with("http") { return; }
+        // Never use sign-in, consent, challenge or playlist URLs as media
+        // candidates: they are navigation pages, not embedded players.
+        if let Ok(u) = url::Url::parse(&abs) {
+            let path = u.path().to_ascii_lowercase();
+            if ["/signin", "login", "logout", "consent", "challenge", "playlist", "/sorry", "/auth/"
+            ].iter().any(|m| path.contains(m)) {
+                return;
+            }
+        }
+        if !out.contains(&abs) { out.push(abs); }
+    };
+    let content_re = Regex::new(r#"(?is)content\s*=\s*["']([^"']+)["']"#).unwrap();
+    let key_re = Regex::new(r#"(?is)(?:property|name|itemprop)\s*=\s*["']([^"']+)["']"#).unwrap();
+    if let Ok(meta_re) = Regex::new(r"(?is)<meta\b[^>]*>") {
+        for m in meta_re.find_iter(&body).take(300) {
+            let tag = m.as_str();
+            let Some(content) = content_re.captures(tag).map(|c| c[1].to_string()) else { continue };
+            let key = key_re.captures(tag).map(|c| c[1].to_ascii_lowercase()).unwrap_or_default();
+            // Only player/video URL keys; skip width, height and mime type.
+            if matches!(key.as_str(), "og:video" | "og:video:url" | "og:video:secure_url" | "twitter:player" | "twitter:player:stream") {
+                push(&content);
+            }
+        }
+    }
+    for pat in [
+        r#"(?is)<iframe\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#,
+        r#"(?is)<video\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#,
+        r#"(?is)<source\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#,
+    ] {
+        if let Ok(re) = Regex::new(pat) {
+            for c in re.captures_iter(&body).take(5) { push(&c[1]); }
+        }
+    }
+    out.truncate(6);
+    out
+}
 
 // ---------------------------------------------------------------------------
 // SABR segment replay
@@ -810,4 +1002,24 @@ pub async fn extension_resolved_download(
     let _ = final_source;
     let settings = settings_ref.lock().clone();
     move_finished_media(&parts, &settings, &item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overall_progress;
+
+    #[test]
+    fn hls_fragment_progress_uses_fragment_index() {
+        // Initial estimate line: ignore it.
+        assert_eq!(overall_progress("[download] 100.0% of ~825.00B at 0.00B/s ETA Unknown (frag 0/1)", 100.0), 0.0);
+        // Per-fragment percent is folded into the overall range.
+        let p = overall_progress("[download]  28.9% of ~109.94KiB at 7.81KiB/s ETA Unknown (frag 3/10)", 28.9);
+        assert!((p - 22.89).abs() < 0.05, "got {p}");
+    }
+
+    #[test]
+    fn plain_progress_is_clamped_below_completion() {
+        assert_eq!(overall_progress("[download]  42.0% of 10.00MiB at 1.00MiB/s ETA 00:05", 42.0), 42.0);
+        assert_eq!(overall_progress("[download] 100.0% of 10.00MiB at 1.00MiB/s ETA 00:00", 100.0), 99.0);
+    }
 }

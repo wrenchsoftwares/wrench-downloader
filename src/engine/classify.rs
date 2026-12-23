@@ -109,7 +109,9 @@ pub fn quality_selector(quality: &str) -> String {
         "audio" => "bestaudio/best".into(),
         other => {
             let h: i32 = other.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(1080);
-            format!("bv*[height<={h}][ext=mp4]+ba[ext=m4a]/b[height<={h}][ext=mp4]/bv*[height<={h}]+ba/b[height<={h}]")
+            // Trailing `/b` keeps generic direct links working: their single
+            // format has no height field, so every height filter rejects it.
+            format!("bv*[height<={h}][ext=mp4]+ba[ext=m4a]/b[height<={h}][ext=mp4]/bv*[height<={h}]+ba/b[height<={h}]/b")
         }
     }
 }
@@ -142,6 +144,14 @@ mod tests {
         assert_eq!(classify("https://example.com/hls/MASTER.MPD", "best"), UrlKind::Manifest);
         assert_eq!(classify("https://example.com/master?token=abc", "best"), UrlKind::Manifest);
         assert_eq!(classify("https://example.com/live/playlist/", "best"), UrlKind::Manifest);
+    }
+
+    #[test]
+    fn height_selector_keeps_plain_fallback_for_unknown_height() {
+        let s = quality_selector("1080p");
+        assert!(s.ends_with("/b"));
+        assert!(s.contains("height<=1080"));
+        assert_eq!(quality_selector("audio"), "bestaudio/best");
     }
 
     #[test]

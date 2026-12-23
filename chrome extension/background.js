@@ -279,7 +279,13 @@ chrome.webRequest.onHeadersReceived.addListener(
       url.includes("/mp4a/") || url.includes("/audio/") || url.includes("/aac/") ||
       url.match(/\.(mp3|aac|m4a|ogg|opus)($|\?)/i) || url.match(/[-_]audio(\.|\/|$)/i);
     // Extension-less manifests classify by path markers (see isManifestUrl).
-    const manifestKind = isManifestUrl(url) ? manifestType(url) : "";
+    // Weak "/manifest/" paths count only when the server sends playlist
+    // bytes (HLS/DASH/binary). Web-app manifests are JSON/HTML documents.
+    let manifestKind = isManifestUrl(url) ? manifestType(url) : "";
+    if (!manifestKind && /\/manifest\//i.test(url) &&
+        /mpegurl|dash\+xml|octet-stream|video\//i.test(contentType)) {
+      manifestKind = manifestType(url);
+    }
     const isHls = manifestKind === "hls" || url.includes(".m3u8") || contentType.includes("mpegurl") || contentType.includes("application/x-mpegurl");
     const isDash = manifestKind === "dash" || url.includes(".mpd") || contentType.includes("dash+xml");
     const isVideo = contentType.startsWith("video/") || url.match(/\.(mp4|webm|mkv|m4v|mov|avi)($|\?)/i) ||
@@ -397,7 +403,7 @@ function isManifestUrl(u) {
   const s = String(u || "").toLowerCase();
   return s.includes(".m3u8") || s.includes(".mpd") ||
     s.includes("hls_playlist") || s.includes("hls_variant") ||
-    s.includes("manifest.googlevideo.com") || /\/manifest\//.test(s);
+    s.includes("manifest.googlevideo.com") || /\/manifest\/(?:dash|hls|master|playlist)/.test(s);
 }
 
 function manifestType(u) {

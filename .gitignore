@@ -49,7 +49,6 @@ PublishScripts/
 # Python test scripts & temp caches
 __pycache__/
 *.py
-!/.agents/**/*.py
 *.pyc
 *.part
 *.part-*
@@ -70,3 +69,6 @@ target/
 
 # Runtime data (history may contain metadata; Parts holds temporary cookie jars)
 Data/
+
+# Local skill test scripts (keep on disk, do not upload)
+/.agents/skills/*/scripts/

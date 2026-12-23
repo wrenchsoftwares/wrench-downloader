@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$version = "26.4.5"
+$version = "26.4.6"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $root
 

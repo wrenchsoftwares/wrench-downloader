@@ -483,7 +483,7 @@ impl AppView {
             .border_b_1().border_color(theme.border)
             .child(Label::new("🔧").text_xl())
             .child(Label::new(self.tr("app.title")).text_lg())
-            .child(Label::new(self.fmt("main.version", &["26.4.5"])).text_xs().text_color(theme.muted_foreground))
+            .child(Label::new(self.fmt("main.version", &["26.4.6"])).text_xs().text_color(theme.muted_foreground))
             .child(div().flex_1())
             // Natural alignment: Arabic starts at the right edge, Latin URLs
             // stay left. BiDi levels come from the fork's gpui-bidi layer.
@@ -1223,7 +1223,7 @@ impl AppView {
             .child(div().w(px(440.)).p_5().rounded_lg().bg(theme.background)
                 .border_1().border_color(theme.border).flex().flex_col().gap_2()
                 .child(Label::new(self.tr("app.title")).text_lg())
-                .child(Label::new(self.fmt("main.version", &["26.4.5 (Rust + GPUI Kit)"])).text_sm())
+                .child(Label::new(self.fmt("main.version", &["26.4.6 (Rust + GPUI Kit)"])).text_sm())
                 .child(Label::new(self.tr("main.aboutDescription")).text_sm())
                 .child(div().flex_row_dir(cx).justify_flex_end().pt_3()
                     .child(Button::new("about-close").primary().label(self.tr("common.close"))

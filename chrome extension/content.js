@@ -8,6 +8,40 @@
   const pageCapturedStreams = [];
   let currentOpenMenu = null;
 
+  // After the extension is reloaded, this page's extension context is
+  // invalidated. chrome.runtime calls then throw synchronously. Send safely so
+  // the page never gets an uncaught error.
+  function safeSendMessage(message) {
+    try {
+      if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.sendMessage) {
+        return Promise.resolve(null);
+      }
+      const result = chrome.runtime.sendMessage(message);
+      if (result && typeof result.catch === "function") {
+        return result.catch(() => null);
+      }
+      return Promise.resolve(null);
+    } catch (e) {
+      return Promise.resolve(null);
+    }
+  }
+
+  function safeSendMessageCb(message, callback) {
+    try {
+      if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.sendMessage) {
+        if (callback) callback(null, true);
+        return;
+      }
+      chrome.runtime.sendMessage(message, (res) => {
+        let err = null;
+        try { err = chrome.runtime.lastError; } catch (e) { err = e; }
+        if (callback) callback(res, !!err);
+      });
+    } catch (e) {
+      if (callback) callback(null, true);
+    }
+  }
+
   // Inject in-page sniffer into the main world to intercept fetch/XHR
   function injectSniffer() {
     try {
@@ -57,12 +91,7 @@
         pageCapturedStreams.unshift(item);
       }
 
-      if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
-        chrome.runtime.sendMessage({
-          action: "REPORT_MEDIA",
-          media: item
-        }).catch(() => {});
-      }
+      safeSendMessage({ action: "REPORT_MEDIA", media: item });
 
   // If dropdown is currently open, refresh it live (debounced: HLS players
   // emit network events constantly, and each one used to rebuild the menu)
@@ -123,9 +152,7 @@
         targetVideo._wrenchCapturedStreams.unshift(item);
       }
     }
-    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
-      chrome.runtime.sendMessage({ action: "REPORT_MEDIA", media: item }).catch(() => {});
-    }
+    safeSendMessage({ action: "REPORT_MEDIA", media: item });
   }
 
   window.addEventListener("__WRENCH_PLAYER_RESPONSE__", (e) => {
@@ -141,7 +168,7 @@
         pagePlayerAudioUrl = "";
         pageCapturedStreams.splice(0);
         if (activeVideo) activeVideo._wrenchCapturedStreams = [];
-        chrome.runtime.sendMessage({ action: "CLEAR_MEDIA" }).catch(() => {});
+        safeSendMessage({ action: "CLEAR_MEDIA" });
       }
       // Fresh manifests first: one authorized URL carries ALL renditions.
       ["hls", "dash"].forEach(kind => {
@@ -209,7 +236,7 @@
   async function getBackgroundState() {
     let bgMedia = [], sabrSets = [];
     try {
-      const response = await chrome.runtime.sendMessage({ action: "GET_MEDIA" }).catch(() => null);
+      const response = await safeSendMessage({ action: "GET_MEDIA" });
       if (response && response.media) bgMedia = response.media;
       if (response && response.sabr) sabrSets = response.sabr;
     } catch (e) {}
@@ -490,6 +517,73 @@
     sniffVideoSources(video);
   }
 
+  // Find a post's own permalink inside a feed container. Generic: a link
+  // whose path identifies one post, keeping query parameters that carry the
+  // id (for example /watch/?v=123). Only tracking parameters are removed.
+  // Video post links are preferred, then status/post links, then share links;
+  // links on the same origin as the page win a tie.
+  function findPostPermalink(container) {
+    try {
+      if (!container) return "";
+      const tracking = /^(?:utm_\w+|fbclid|gclid|igshid?|si|ref|ref_src|ref_url|feature|s|t)$/i;
+      const clean = (href) => {
+        try {
+          const u = new URL(href, window.location.href);
+          if (!/^https?:$/i.test(u.protocol)) return "";
+          for (const key of Array.from(u.searchParams.keys())) {
+            if (tracking.test(key)) u.searchParams.delete(key);
+          }
+          return u.origin + u.pathname + u.search;
+        } catch (e) { return ""; }
+      };
+      const hasPostId = (u) => {
+        const p = u.pathname;
+        if (/\/(?:status|reel|p|posts|permalink|comments|videos?)\/[^/]+/i.test(p)) return true;
+        if (/\/share\/[a-z]\/[^/]+/i.test(p)) return true;
+        if (/\/(?:watch|video\.php|permalink\.php)\/?$/i.test(p) &&
+            (u.searchParams.get("v") || u.searchParams.get("story_fbid"))) return true;
+        return false;
+      };
+      const rankOf = (u) => {
+        const p = u.pathname;
+        if (/\/(?:reel|watch|videos?|video\.php)\/?/i.test(p)) return 0;
+        if (/\/(?:status|comments)\//i.test(p)) return 1;
+        if (/\/(?:p|posts|permalink|permalink\.php)\//i.test(p)) return 2;
+        if (/\/share\//i.test(p)) return 3;
+        return 99;
+      };
+      let best = null;
+      container.querySelectorAll("a[href]").forEach((a) => {
+        const raw = a.getAttribute("href") || "";
+        if (!raw || /^(?:#|javascript:)/i.test(raw)) return;
+        const href = clean(a.href || raw);
+        if (!href) return;
+        let u;
+        try { u = new URL(href); } catch (e) { return; }
+        if (!hasPostId(u)) return;
+        const score = rankOf(u) * 2 + (u.origin === window.location.origin ? 0 : 1);
+        if (!best || score < best.score) best = { score, href };
+      });
+      return best ? best.href : "";
+    } catch (e) { return ""; }
+  }
+
+  // Some feeds do not wrap videos in an article-like container. Walk up a few
+  // ancestors and take the nearest one that holds a post-like link. Stops at
+  // main/feed containers so page navigation links are not used.
+  function findNearPermalink(video) {
+    try {
+      let el = video && video.parentElement;
+      for (let depth = 0; depth < 10 && el && el !== document.body && el !== document.documentElement; depth++, el = el.parentElement) {
+        const role = (el.getAttribute("role") || "").toLowerCase();
+        if (el.tagName === "MAIN" || role === "main" || role === "feed") break;
+        const found = findPostPermalink(el);
+        if (found) return found;
+      }
+    } catch (e) {}
+    return "";
+  }
+
   // Extract post context (permalink and post text) for any feed-based site (X/Twitter, Reddit, FB, IG, etc.)
   function getVideoContext(video) {
     if (!video) return { pageUrl: window.location.href, title: getCleanVideoTitle() };
@@ -498,12 +592,8 @@
       // Find enclosing feed container / article / tweet
       const container = video.closest("article, [data-testid='tweet'], [role='article'], .tweet, li, [data-testid='cellInnerDiv']");
       if (container) {
-        // Look for permalink to this specific post
-        const link = container.querySelector("a[href*='/status/'], a[href*='/p/'], a[href*='/reel/'], a[href*='/comments/'], a[href*='/watch/']");
-        let postUrl = "";
-        if (link && link.href) {
-          postUrl = link.href.split("?")[0]; // Clean query parameters
-        }
+        // Look for the permalink to this specific post
+        const postUrl = findPostPermalink(container) || findNearPermalink(video);
 
         // Look for text content of the post
         let postTitle = "";
@@ -520,6 +610,11 @@
           pageUrl: postUrl || window.location.href,
           title: postTitle || getCleanVideoTitle()
         };
+      }
+      // No article-like container: still try the nearest post link.
+      const nearbyUrl = findNearPermalink(video);
+      if (nearbyUrl) {
+        return { pageUrl: nearbyUrl, title: getCleanVideoTitle(video) };
       }
     } catch (e) {}
 
@@ -604,7 +699,7 @@
         .map(r => r.name)
         .filter(u => typeof u === "string" && (
           /\.m3u8($|\?)/i.test(u) || /\.mpd($|\?)/i.test(u) ||
-          /hls_playlist|hls_variant|manifest\.googlevideo\.com|\/manifest\//i.test(u) ||
+          /hls_playlist|hls_variant|manifest\.googlevideo\.com|\/manifest\/(?:dash|hls|master|playlist)/i.test(u) ||
           /\.(mp4|webm|mov)($|\?)/i.test(u)));
     } catch (e) { return []; }
   }
@@ -675,10 +770,8 @@
   async function resolveConcreteStreamUrl() {
     const pool = [];
     try {
-      if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
-        const r = await chrome.runtime.sendMessage({ action: "GET_MEDIA" }).catch(() => null);
-        ((r && r.media) || []).forEach(m => { if (m && m.url) pool.push(m.url); });
-      }
+      const r = await safeSendMessage({ action: "GET_MEDIA" });
+      ((r && r.media) || []).forEach(m => { if (m && m.url) pool.push(m.url); });
     } catch (e) {}
     try {
       pageCapturedStreams.forEach(s => { if (s && s.url) pool.push(s.url); });
@@ -827,7 +920,7 @@
   // tokens, unlike re-resolved or stale captured links.
   function collectPageEmbeddedMedia() {
     const found = [];
-    const isManifest = (u) => /hls_playlist|hls_variant|manifest\.googlevideo\.com|\/manifest\//i.test(u || "");
+    const isManifest = (u) => /hls_playlist|hls_variant|manifest\.googlevideo\.com|\/manifest\/(?:dash|hls|master|playlist)/i.test(u || "");
     // Page-issued rendition URLs: the player config carries the exact signed
     // stream URLs (e.g. googlevideo videoplayback + itag) with fresh auth
     // params. This is the IDM-equivalent capture: no page re-resolve needed.
@@ -864,7 +957,7 @@
     try {
       const re = /"(https?:\/\/[^"\\\s]+?\.(?:mp4|webm|mkv|m3u8|mpd|mov)(?:\?[^"\\\s]*)?)"|'(https?:\/\/[^'\\\s]+?\.(?:mp4|webm|mkv|m3u8|mpd|mov)(?:\?[^'\\\s]*)?)'/gi;
       // Extension-less HLS/DASH masters (hlsManifestUrl and friends).
-      const reManifest = /"(https?:\/\/(?:manifest\.googlevideo\.com[^"\\\s]*|[^"\\\s]*hls_playlist[^"\\\s]*|[^"\\\s]*\/manifest\/[^"\\\s]*))"/gi;
+      const reManifest = /"(https?:\/\/(?:manifest\.googlevideo\.com[^"\\\s]*|[^"\\\s]*hls_playlist[^"\\\s]*|[^"\\\s]*\/manifest\/(?:dash|hls|master|playlist)[^"\\\s]*))"/gi;
       // Page-issued rendition URLs (signed videoplayback + itag pairs).
       const reRendition = /"(https?:\/\/[^"\\\s]*googlevideo\.com\/videoplayback[^"\\\s]*?[?&]itag=\d+[^"\\\s]*)"/gi;
       document.querySelectorAll("script:not([src])").forEach(s => {
@@ -1010,7 +1103,7 @@
     });
     const isManifestEntry = (m) =>
       m.type === "hls" || m.type === "dash" ||
-      /hls_playlist|hls_variant|manifest\.googlevideo\.com|\/manifest\/|\.m3u8(\?|#|$)|\.mpd(\?|#|$)/i.test(m.url || "") ||
+      /hls_playlist|hls_variant|manifest\.googlevideo\.com|\/manifest\/(?:dash|hls|master|playlist)|\.m3u8(\?|#|$)|\.mpd(\?|#|$)/i.test(m.url || "") ||
       (m.contentType && (m.contentType.includes("mpegurl") || m.contentType.includes("dash")));
     const getDirectSizeBytes = (m) => {
       const bytes = Number(m.contentLengthBytes);
@@ -1080,10 +1173,15 @@
     const audioFallback = (!audioItag && pagePlayerAudioUrl && !isExpiredStreamUrl(pagePlayerAudioUrl)) ?
       { url: pagePlayerAudioUrl, referer: postPageUrl, userAgent: navigator.userAgent } : null;
     const audioForVideo = audioItag || audioFallback;
+    // Heights the page itself advertises are listed once as page-resolve
+    // rows below; skip their captured direct row so the menu does not show a
+    // separate "Direct stream" entry for the same quality.
+    const advertisedHeights = new Set([...pagePlayerLadder, ...collectEmbeddedQualityLabels()]);
     Array.from(itagVideo.entries())
       .sort((a, b) => b[0] - a[0])
       .slice(0, 6)
       .forEach(([h, m]) => {
+        if (advertisedHeights.has(h)) return;
         const label = `${h}p`;
         const ext = getItagContainer(m.url);
         const w = Math.round(h * 16 / 9);
@@ -1522,34 +1620,37 @@
         items.some(i => i.quality && /^\d+p$/i.test(i.quality));
       if (hasVideo && /^https?:\/\//i.test(postPageUrl)) {
         const existing = new Set(items.map(i => (i.quality || "").toLowerCase()));
-        // Only invent a ladder when the page/player gave us nothing to work
-        // with. Once real heights are known, advertising 4K on a 720p-only
-        // video would be a made-up quality.
+        // Advertised heights come from the page/player first (never invent a
+        // height on a page that reported its real ladder). Offer every one
+        // as a page-resolve row, so the full list is visible without
+        // switching the player quality. Only a page with no reported ladder
+        // falls back to the standard resolution list.
         const knownHeights = new Set([
           ...pagePlayerLadder,
           ...collectEmbeddedQualityLabels(),
           ...[...existing].map(q => parseInt(q, 10)).filter(h => h >= 144 && h <= 4320)
         ]);
-        if (knownHeights.size === 0) {
-          [2160, 1440, 1080, 720, 480, 360, 240, 144].forEach(h => {
-            const label = `${h}p`;
-            if (existing.has(label)) return;
-            existing.add(label);
-            items.push({
-              displayName: `${title} - ${label}.mp4`,
-              title: `${title} - ${label}`,
-              quality: label,
-              format: "mp4",
-              url: postPageUrl,
-              pageUrl: postPageUrl,
-              referrer: postPageUrl,
-              userAgent: navigator.userAgent,
-              badge: label.toUpperCase(),
-              sub: "Resolve via app • yt-dlp reads the page formats",
-              viaPage: true
-            });
+        const ladderHeights = knownHeights.size > 0
+          ? [...knownHeights].sort((a, b) => b - a)
+          : [2160, 1440, 1080, 720, 480, 360, 240, 144];
+        ladderHeights.forEach(h => {
+          const label = `${h}p`;
+          if (existing.has(label)) return;
+          existing.add(label);
+          items.push({
+            displayName: `${title} - ${label}.mp4`,
+            title: `${title} - ${label}`,
+            quality: label,
+            format: "mp4",
+            url: postPageUrl,
+            pageUrl: postPageUrl,
+            referrer: postPageUrl,
+            userAgent: navigator.userAgent,
+            badge: label.toUpperCase(),
+            sub: "Resolve via app • yt-dlp reads the page formats",
+            viaPage: true
           });
-        }
+        });
         if (!existing.has("audio")) {
           items.push({
             displayName: `${title} - audio.mp3`,
@@ -1671,12 +1772,7 @@
           video._wrenchCapturedStreams.unshift(item);
         }
 
-        if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
-          chrome.runtime.sendMessage({
-            action: "REPORT_MEDIA",
-            media: item
-          }).catch(() => {});
-        }
+        safeSendMessage({ action: "REPORT_MEDIA", media: item });
       }
     });
   }
@@ -1710,6 +1806,19 @@
     currentOpenMenu = menu;
     positionDropdownMenu(menu, btn);
   }
+
+  // Close the menu when the user clicks anywhere outside it. Clicks on the
+  // menu itself (a download row) and on the Wrench button are left alone; the
+  // button toggles the menu with its own click handler.
+  document.addEventListener("pointerdown", (e) => {
+    if (!currentOpenMenu) return;
+    const t = e.target;
+    if (currentOpenMenu.contains(t)) return;
+    const btn = currentOpenMenu._btn;
+    if (btn && (t === btn || (btn.contains && btn.contains(t)))) return;
+    currentOpenMenu.remove();
+    currentOpenMenu = null;
+  }, true);
 
   // Keep the menu anchored to the button and fully inside the viewport. It is
   // position:fixed, so these are viewport coordinates (no scroll offsets) and
@@ -1781,8 +1890,8 @@
       let items = [];
       let bgMedia = [];
       let sabrSets = [];
-      if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
-        const response = await chrome.runtime.sendMessage({ action: "GET_MEDIA" }).catch(() => null);
+      {
+        const response = await safeSendMessage({ action: "GET_MEDIA" });
         if (response && response.media) bgMedia = response.media;
         if (response && response.sabr) sabrSets = response.sabr;
       }
@@ -1872,7 +1981,7 @@
     if (/^(blob:|data:|chrome-extension:\/\/)/i.test(u)) return false;
     if (/\.(mp4|webm|m3u8|mpd|m4s|mkv|mov)($|\?|#)/i.test(u)) return true;
     if (/[?&]itag=\d+/i.test(u)) return true;
-    if (/hls_playlist|hls_variant|manifest\.googlevideo\.com|\/manifest\//i.test(u)) return true;
+    if (/hls_playlist|hls_variant|manifest\.googlevideo\.com|\/manifest\/(?:dash|hls|master|playlist)/i.test(u)) return true;
     return false;
   }
 
@@ -1968,11 +2077,11 @@
     };
 
     if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
-      chrome.runtime.sendMessage({
+      safeSendMessageCb({
         action: "SEND_TO_APP",
         payload: payload
-      }, (res) => {
-        if (chrome.runtime.lastError || !res || !res.success) {
+      }, (res, failed) => {
+        if (failed || !res || !res.success) {
           alert("Wrench Downloader app is not running or bridge failed.\nPlease start Wrench Downloader!");
         } else {
           console.log("Download sent to Wrench Downloader:", res);
@@ -1995,7 +2104,7 @@
   function sendMagnetToApp(magnet) {
     try {
       if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
-        chrome.runtime.sendMessage({
+        safeSendMessageCb({
           action: "SEND_TO_APP",
           payload: {
             url: magnet,
